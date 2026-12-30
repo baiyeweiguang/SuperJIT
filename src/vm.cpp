@@ -4,6 +4,7 @@
 
 #include "ffi.hpp"
 #include "functions.hpp"
+#include "native_loop.hpp"
 #include "numbers.hpp"
 #include "runtime.hpp"
 #include "zygote.hpp"
@@ -452,9 +453,17 @@ Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
           if (a < pc - 1 && pc - 1 != rejected && opt.jit && !opt.fuel &&
               stack.size() == base + fn.locals) {
             auto locals = std::span<Value>(stack).subspan(base, fn.locals);
+            LoopContext ctx{h, inst, a};
+            const auto head = a;
             if (jit.enter(fn, a, pc - 1, locals, inst.globals, opt.threshold,
-                          u.prepared, &rejected))
+                          u.prepared, &rejected, &ctx)) {
+              if (h.used() >= next_gc) collect();
               tick();
+              if (a != head) {
+                pc = a;
+                break;
+              }
+            }
           }
           if (op.flags && uint32_t(op.b) + op.flags <= fn.locals)
             std::fill_n(stack.data() + base + op.b, op.flags, Value{});

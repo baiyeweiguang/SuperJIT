@@ -7,6 +7,8 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+
+#include "native_loop.hpp"
 #if defined(__APPLE__) && defined(__aarch64__)
 #include <pthread.h>
 #endif
@@ -258,6 +260,7 @@ struct Variable {
 struct Region {
   std::vector<Variable> variables;
   U instructions = 0;
+  std::unique_ptr<NativeLoop> numeric;
   void* memory = nullptr;
   std::size_t mapped = 0;
 
@@ -502,7 +505,7 @@ void RegionJit::prepare(const Module& module) {
 bool RegionJit::enter(const Function& fn, U head, U back,
                       std::span<Value> locals, std::span<Value> globals,
                       unsigned threshold, const RegionJit* prepared,
-                      uint32_t* rejected) {
+                      uint32_t* rejected, LoopContext* loop) {
   if (head >= back || back >= fn.code.size() || fn.code[back].op != Op::Jump ||
       fn.code[back].a != head)
     return false;
@@ -545,35 +548,51 @@ bool RegionJit::enter(const Function& fn, U head, U back,
     if (rejected) *rejected = back;
     return false;
   }
-  if (site->region && !site->region->inputs(locals, globals, frame))
-    return false;
-  if (!site->region || !site->region->memory) {
-    if (!site->region && ++site->heat < threshold) return false;
+  auto execute = [&](Region& r) {
+    if (!r.numeric) return r.inputs(locals, globals, frame) && run(r);
+    U n = 0;
+    uint64_t work = 0;
+    if (!loop || !r.numeric->run(r.memory, locals, *loop, n, work))
+      return false;
+    ++runs;
+    steps += n;
+    instructions += work;
+    return true;
+  };
+  if (site->region && site->region->memory) return execute(*site->region);
+  if (++site->heat < threshold) return false;
+  {
     auto region = std::make_unique<Region>();
     Assembler a;
     Trace trace;
-    if (!region->translate(a, fn, head, back, dump_ir ? &trace : nullptr)) {
-      site->rejected = true;
-      if (rejected) *rejected = back;
-      return false;
-    }
-    if (!region->inputs(locals, globals, frame)) {
-      // The current invocation is polymorphic. Keep only the guards,
-      // so a later integer call is eligible without mapping cold code.
-      site->region = std::move(region);
-      return false;
+    bool integer =
+        region->translate(a, fn, head, back, dump_ir ? &trace : nullptr);
+    if (!integer || !region->inputs(locals, globals, frame)) {
+      a.code.clear();
+      if (loop)
+        region->numeric = NativeLoop::compile(fn, head, back, locals, *loop,
+                                              a.code, dump_jit || dump_ir);
+      if (!region->numeric) {
+        if (integer)
+          site->heat = 0;
+        else {
+          site->rejected = true;
+          if (rejected) *rejected = back;
+        }
+        return false;
+      }
     }
     if (!region->install(a.code)) {
       site->rejected = true;
       return false;
     }
-    if (dump_jit || dump_ir)
+    if (!region->numeric && (dump_jit || dump_ir))
       region->dump(fn, head, back, a.code.size(), dump_ir ? &trace : nullptr);
     site->region = std::move(region);
     bytes += a.code.size();
     ++compiles;
   }
 
-  return run(*site->region);
+  return execute(*site->region);
 }
 }  // namespace sj

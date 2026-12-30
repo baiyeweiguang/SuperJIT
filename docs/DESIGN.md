@@ -35,9 +35,15 @@ The default 64 MiB heap budget covers values and charged raw regions. Account se
 
 ## 4. Native loops
 
-[jit.cpp](../src/jit.cpp) counts loop backedges. Eligible arithmetic regions are lowered to a temporary representation and then to x86-64 or ARM64 instructions. The default threshold is 64. Regions use a smaller signed integer range than the general VM. Type and range guards protect every entry. Each iteration computes temporary values and commits the whole set together. A failed guard returns to the interpreter without replaying a partial update.
+[jit.cpp](../src/jit.cpp) counts loop backedges with a default threshold of 64. Straight-line small-integer loops check and commit each trip as a unit. These regions alone support ahead-of-request preparation. The [numeric compiler](../src/native_loop.cpp) specializes other eligible loops using the current inputs. Use `--json --dump-jit` to inspect region bounds, array views, inline counts and native execution counters. Either `--no-jit` or a positive fuel budget selects interpretation.
 
-After at most 4,096 complete iterations the VM can check the deadline. A positive instruction budget selects the interpreter. Code pages transition from writable to executable on Linux. The Apple ARM64 path uses platform JIT write protection. If executable memory is unavailable execution continues in the VM.
+The [x86-64 and ARM64 emitters](../src/loop_asm.hpp) keep scalars and expression results in caller-saved floating-point registers, spilling to a private frame. Double arithmetic and square roots preserve evaluation order. Signed 31-bit integers are exactly representable in double registers and checked after arithmetic. Unordered comparisons fall back to the VM. Every chunk returns after at most 4,096 dynamic backedges for deadline and task checks.
+
+Each invocation checks array layouts anew and bounds-checks every access. Supported layouts include byte, int and f64 buffers and selected ordinary arrays. Small integer slots can be accessed directly. Arrays of boxed doubles use private copies with an aggregate limit of 8,192 elements per invocation. Aliased boxed views, mixed representations and oversized copies fall back. Borrowed addresses never cross an allocation, collection, host call or task switch during native execution.
+
+The compiler handles branches, nested loops, straight-line numeric functions and selected direct procedure calls. Ordinary side exits resume at a statement boundary, preserving completed writes. Expanded procedures may write arrays only through private copies. A failed guard discards the chunk before replay in the VM. Recursion, closures, dynamic dispatch, foreign calls and unsupported instructions stay in the interpreter.
+
+Linux changes code pages from writable to executable. Apple ARM64 uses system JIT write protection. Mapping failure leaves the interpreter available.
 
 ```sh
 printf 'let i=0; while(i<1000){i+=1}; print(i)' | ./sj --jit-warmup --dump-jit --dump-ir -

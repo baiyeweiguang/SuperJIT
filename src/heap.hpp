@@ -103,6 +103,15 @@ class Heap {
   // Return false on an incompatible representation. Callers then use
   // the generic path, including its conversion and diagnostic rules.
   bool read_real(Value value, double& number) const;
+  // Non-owning, synchronous view. No GC, allocation, resize, foreign call
+  // or task switch is allowed while native code uses this pointer.
+  struct LoopView {
+    enum Layout { Unsupported, Tagged, Bytes, Doubles, Integers };
+    Layout layout = Unsupported;
+    uint32_t count = 0;
+    void* data = nullptr;
+  };
+  LoopView loop_view(Value) const;
   bool indexed(Value array, Value key, Value& value, bool store);
   // The symbol must belong to an immutable module outliving this heap.
   bool record_slot(Value object, const std::string& name, Value& value,

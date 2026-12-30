@@ -22,11 +22,7 @@ Parsed decimal tokens can reference immutable JSON input. Retaining a single tok
 
 ## Remaining gaps
 
-The [ten-way comparison](../results/README.md) shows the cost of running numerical code in the VM. For instance, the NBody floating-point loop cannot enter the integer JIT. Even the faster of the two script engines took about 54 seconds for five million steps. Rust took 229 ms.
-
-Both HTTP inputs still used more peak RSS than TinyJIT, by 128 and 60 KiB. In a separate 3,000-request diagnostic run the value heap peaked at just 58,792 bytes. Executable pages, libraries and host allocations account for much of the rest. An additional 21 pairs at each size gave median peaks of 1,216 / 1,152 and 1,212 / 1,152 KiB respectively (SuperJIT / TinyJIT). Mandelbrot 1000 changed order across measurements. Three additional pairs gave medians of 1,316 / 1,280 KiB, with SuperJIT ranging from 1,236 to 1,320 KiB.
-
-Four separate short scripts also used more memory than TinyJIT. In a separate check, three byte-identical executable copies each ran the same print script 31 times. Their median peaks ranged from 976 to 1,100 KiB. Small differences in process peaks may vary with the host and the pages resident during startup.
+Mandelbrot 1000 and both HTTP inputs used more peak RSS than TinyJIT. MerkleTrees 17 had a higher median time. These [interpreter measurements](../results/README.md) include touched code pages and host allocations. See the [native loop design](DESIGN.md#4-native-loops) for default-mode behavior.
 
 ## Compatibility checks
 
@@ -36,66 +32,30 @@ Four separate short scripts also used more memory than TinyJIT. In a separate ch
 | Imports | 5/5 in each mode | One temporary path normalized per mode |
 | FFI example | Same numeric value in both modes | SuperJIT prints `10` where the reference prints `1e+01` |
 | Negative scripts | 37 compile rejections and 31 runtime rejections out of 72 | Four ordinary integer cases differ. 63 agree on phase. Nine diagnostics need separate message or position review |
-| JIT | Small-integer native loop paths on x86-64 and ARM64, 11 emulated ARM64 emitter cases | Floating point, most calls, recursion and array updates use the interpreter |
+| JIT | Small integers, doubles, guarded array access, branches, nested loops and selected direct calls. 59 differential cases passed on x86-64 and emulated Linux ARM64 | Recursion, dynamic calls and unsupported types use the VM. No hardware ARM64 timings yet |
 | Platforms | Linux x86-64 local regression, sanitizer and performance runs. [CI checks](https://github.com/baiyeweiguang/SuperJIT/actions/workflows/test.yml) on Linux x86-64, Linux ARM64 and macOS | The Linux performance tables cannot establish Apple ARM64 performance |
 
 A reference script whose name mentions JIT can still execute in the VM. Use `--json --dump-jit --dump-ir` for evidence of actual native entry. Keep the last line of stderr as the JSON record when combining diagnostic switches.
 
-## Reading the comparison
-
-Each of the 18 inputs used one fresh process per implementation, on one logical CPU per input. All 180 responses matched the expected bytes. The measurements use SuperJIT [bfb4e7c](https://github.com/baiyeweiguang/SuperJIT/tree/bfb4e7c6c5a740f9a89eb4d3af5545f9b0956ad7) with libffi and TinyJIT 261cca8. Both were rebuilt and matched the measured binaries byte for byte. TinyJIT ran its x86-64 interpreter. The results do not predict ARM64 JIT performance.
-
-The [two tables](../results/README.md) give milliseconds and KiB. Timing includes startup and excludes building native binaries. Other languages use ports from the [historical TinyJIT benchmarks](https://github.com/baiyeweiguang/TinyJIT/tree/3ae366188e9cdf398d97c6d43df2481a5df33069/bench), [Programming Language Benchmarks](https://github.com/hanabi1224/Programming-Language-Benchmarks/tree/ad18b203dd1769724f4eea94fc3ac1e99f6593e0/bench/algorithm) and local adaptations. Data structures and libraries vary, including yyjson for C++ and LuaJIT. HTTP uses loopback TCP with up to 128 outstanding requests and one JSON POST per connection. The script engines run the same event loop. Other ports use batches or async callbacks.
-
-A fresh process's maximum resident set includes touched code pages and allocator overhead. Idle proportional set size is summed across the service process tree with no worker executing. Active worker peaks and optional infrastructure must be measured separately in production. `heap_peak_bytes` alone cannot establish an RSS win.
-
 ## Agent workloads
 
-The first eight rows use 101 pairs each in default mode, alternating order on one CPU with the file cache intact. The three record layouts use 11 pairs each with JIT disabled in both engines. Each run checks every row. Cold measurements include startup through exit. Speedup is TinyJIT time divided by SuperJIT time.
+Both engines used `--no-jit` in fresh processes. The first eight rows have 101 pairs each. Each record layout has 11 pairs. We alternated launch order on CPU 3 with the file cache intact. Values are medians. SuperJIT peak RSS for an empty file ranged from 940 to 1,148 KiB.
 
-Each service test uses 11 independent sessions, preloading the entry point and 30 functions, then warming up once. The short and long runs verify 330 and 11,000 pairs of order requests. Latencies include the socket round trip, fork and execution. Percentiles pool all requests. Idle PSS is the median of 11 process-tree totals at each checkpoint. There is no extra cache daemon, precompilation or forced final collection.
+| Input | SuperJIT (ms) | TinyJIT (ms) | SuperJIT RSS (KiB) | TinyJIT RSS (KiB) |
+|:--|--:|--:|--:|--:|
+| Empty file | **0.593** | 0.682 | 1,084 | **1,024** |
+| Print one line | **0.620** | 0.732 | 1,104 | **1,024** |
+| Recursive fib(20) | **1.748** | 1.980 | 1,100 | **1,024** |
+| Sum 20K integers | **1.586** | 1.867 | 1,104 | **1,024** |
+| JSON round trip | **2.165** | 4.249 | **1,104** | 1,152 |
+| Log count | **1.621** | 9.253 | 1,104 | **1,024** |
+| Object updates | **2.441** | 3.105 | **1,104** | 1,152 |
+| Record ring | **1.924** | 3.589 | **1,104** | 1,152 |
+| 100K objects | **30.247** | 69.949 | **2,476** | 4,560 |
+| 100K i64 + i32 | **29.093** | 56.497 | **2,092** | 2,176 |
+| 100K i32 + i32 | **45.761** | 58.554 | **1,708** | 1,792 |
 
-### Time
-
-| Workload / input | SuperJIT 0.4 (ms) | TinyJIT (ms) | Speedup |
-|:--|--:|--:|--:|
-| Empty file | **0.585** | 0.675 | 1.15× |
-| Print one line | **0.628** | 0.731 | 1.16× |
-| Recursive fib(20) | **1.696** | 1.992 | 1.17× |
-| Sum 20,000 integers | **0.773** | 1.847 | 2.39× |
-| JSON round trip | **2.168** | 4.255 | 1.96× |
-| Count log entries | **1.646** | 9.222 | 5.60× |
-| Update object fields | **2.372** | 3.057 | 1.29× |
-| Record ring writes | **1.885** | 3.579 | 1.90× |
-| 100K objects | **30.660** | 53.238 | 1.74× |
-| 100K i64 + i32 columns | **28.983** | 42.089 | 1.45× |
-| 100K i32 + i32 columns | **28.796** | 41.679 | 1.45× |
-| 30 calls · median | **0.220** | 0.277 | 1.25× |
-| 30 calls · P95 | **0.359** | 0.445 | 1.24× |
-| 1,000 calls · median | **0.203** | 0.244 | 1.20× |
-| 1,000 calls · P95 | **0.345** | 0.394 | 1.14× |
-
-### Peak RSS and idle service PSS
-
-The last four rows give idle PSS. Change is the percentage difference from TinyJIT.
-
-| Workload / input | SuperJIT 0.4 (KiB) | TinyJIT (KiB) | Change |
-|:--|--:|--:|--:|
-| Empty file | **944** | 1024 | -7.8% |
-| Print one line | 1088 | **1024** | +6.2% |
-| Recursive fib(20) | 1076 | **1024** | +5.1% |
-| Sum 20,000 integers | 1088 | **1024** | +6.2% |
-| JSON round trip | **1092** | 1152 | -5.2% |
-| Count log entries | 1084 | **1024** | +5.9% |
-| Update object fields | **1088** | 1152 | -5.6% |
-| Record ring writes | **1088** | 1152 | -5.6% |
-| 100K objects | **2476** | 4560 | -45.7% |
-| 100K i64 + i32 columns | **2096** | 2176 | -3.7% |
-| 100K i32 + i32 columns | **1716** | 1792 | -4.2% |
-| 30 calls · idle PSS | **418** | 468 | -10.7% |
-| 128 calls · idle PSS | **426** | 460 | -7.4% |
-| 512 calls · idle PSS | **430** | 460 | -6.5% |
-| 1,000 calls · idle PSS | **430** | 460 | -6.5% |
+The order service preloaded the entry point and 30 functions, warmed up once per session and verified 1,000 pairs of calls in each of 11 independent sessions. Requests set `jit=false` for SuperJIT. The TinyJIT service used `--no-jit`. Across all 11,000 pairs, round trips took 201 / 242 µs at the median and 324 / 391 µs at P95 (SuperJIT / TinyJIT). Median total idle PSS across the service process tree was 362 / 446 KiB after 1,000 calls. This includes the launcher and dispatcher. Active worker peaks require separate measurement.
 
 ## Diagnostics and remaining work
 

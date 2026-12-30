@@ -1239,6 +1239,23 @@ Value Heap::value_at(Value obj, std::size_t pos) const {
 // Integer subscripts are common in both typed and general arrays. Decode
 // the header once and keep all accesses bounds checked. Raw memory, strings,
 // missing optional indices and conversions still go through their own paths.
+Heap::LoopView Heap::loop_view(Value v) const {
+  Word i = index_of(v);
+  if ((v.bits & 3) || i >= impl->end) return {};
+  auto* words = impl->words.get();
+  Word head = words[i], count = length(head);
+  if (!count) return {};
+  if (tag(head) == Word(Kind::Array))
+    return {LoopView::Tagged, count, words + words[i + 1]};
+  if (tag(head) != buffer_tag) return {};
+  Word t = words[i + 1];
+  auto layout = t == Byte || t == Word(Num::U8) ? LoopView::Bytes
+                : t == Word(Num::F64)           ? LoopView::Doubles
+                : t == Word(Num::Int)           ? LoopView::Integers
+                                                : LoopView::Unsupported;
+  return {layout, count, words + i + 2};
+}
+
 bool Heap::indexed(Value array, Value key, Value& value, bool store) {
   if (!key.small()) return false;
   Word i = index_of(array), pos = Word(key.small_int());
