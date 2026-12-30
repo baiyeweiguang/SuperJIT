@@ -1,0 +1,32 @@
+name: SuperJIT
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j3 test
+      - run: python3 -B examples/agent_supervisor.py
+      - name: Verify decimal literals and JSON
+        run: |
+          test "$(printf 'print(1.25 + 2.5, 1.5f32, json_stringify(json_parse("4.50")))' | build/sj -)" = "3.75 1.5 4.5"
+      - name: Run a script from a private package
+        run: |
+          build/sj --compile-artifact build/orders.sjp examples/orders.sj
+          test "$(build/sj --artifact build/orders.sjp --input '{"rows":[],"minCents":50}')" = '{"ids":[],"inspected":0}'
+  style:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install clang-format==19.1.7 clang-tidy==19.1.0
+      - run: make format-check
+      - run: make -j3 tidy

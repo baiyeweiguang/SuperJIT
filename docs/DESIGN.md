@@ -1,0 +1,61 @@
+# SuperJIT Design Notes
+
+**English** | [中文](DESIGN_CN.md) · [Home](../README.md) · [Agent specification](AGENT_SPEC.md)
+
+## 1. Request ownership
+
+An agent can send a different program on each request while the host keeps a stable tool catalog. An engine owns its trusted root, capability set, registrations and linked imports. A request owns its entry, module instances, heap, VM stack, jobs, output and effects. A second call sees freshly initialized globals.
+
+```text
+file, batch, IPC worker or C host
+    → engine → resolve imports → compile or load unlinked code → link
+    → instantiate per request → VM ⇄ guarded native loops
+    → finish jobs → encode result, output, effects and diagnostics
+```
+
+[main.cpp](../src/main.cpp) handles CLI modes. [embed.cpp](../src/embed.cpp) implements the [C ABI](../src/sj.h). Bind an engine to one host thread. Register synchronous callbacks with `sj_register`, optionally call `sj_preload`, then call `sj_request`. Copy the response before the next API call. Callback output stays owned by the host and must remain valid until the next engine call. See [embed.c](../examples/embed.c).
+
+## 2. Compilation and linking
+
+[compiler.cpp](../src/compiler.cpp) lowers expressions directly into stack instructions. Static information catches known type conflicts, invalid names and incompatible argument counts. [code.hpp](../src/code.hpp) defines the eight-byte instruction format. Source positions live separately so diagnostics do not enlarge each instruction.
+
+[imports.cpp](../src/imports.cpp) resolves literal paths inside the host root. [engine.cpp](../src/engine.cpp) links exports, call targets and tools after loading dependencies. Only an unlinked unit can enter the [module cache](MODULE_CACHE.md). Process-local addresses, host callbacks and task inputs stay out of portable storage.
+
+[vm.cpp](../src/vm.cpp) dispatches instructions, tracks source positions, retains call frames and checks budgets. Ordinary direct self-recursion can reuse the execution loop. Other calls remain subject to stack limits. A failure reports phase and code as well as available path, source location and call trace.
+
+## 3. Values and collection
+
+Each stack or heap slot occupies four bytes. Nil, booleans and integers in the range −2³⁰ through 2³¹−1 fit in a slot. Wider machine numbers use heap storage as needed. Numeric tokens can survive a JSON round trip without a conversion to double. A request's arena reserves address space up front and touches pages as allocations arrive.
+
+[heap.cpp](../src/heap.cpp) implements scalar boxes, byte strings, typed buffers, arrays, maps and records. A generic array uses stable descriptors and may relocate its backing slots. Typed arrays store elements at their declared width. Equal field layouts can share keys across records. Adding or removing a field converts the record to a general object in place so existing aliases still work.
+
+The non-moving collector marks the stack, inputs, module globals, literals, suspended tasks and live native borrows. It walks children incrementally and rebuilds size-indexed free lists while sweeping. A large allocation can trigger another check before a call. `--gc-end` retains the result as a root while collecting once more before serialization.
+
+The default 64 MiB heap budget covers values and charged raw regions. Account separately for the compiler, host, envelope, output, code pages, fiber stacks, worker heaps, native libraries and subprocesses.
+
+## 4. Native loops
+
+[jit.cpp](../src/jit.cpp) counts loop backedges. Eligible arithmetic regions are lowered to a temporary representation and then to x86-64 or ARM64 instructions. The default threshold is 64. Regions use a smaller signed integer range than the general VM. Type and range guards protect every entry. Each iteration computes temporary values and commits the whole set together. A failed guard returns to the interpreter without replaying a partial update.
+
+After at most 4,096 complete iterations the VM can check the deadline. A positive instruction budget selects the interpreter. Code pages transition from writable to executable on Linux. The Apple ARM64 path uses platform JIT write protection. If executable memory is unavailable execution continues in the VM.
+
+```sh
+printf 'let i=0; while(i<1000){i+=1}; print(i)' | ./sj --jit-warmup --dump-jit --dump-ir -
+./sj --check --dump-bytecode examples/orders.sj
+```
+
+The first command reports region bounds, byte counts, guards and writebacks on stderr. `--prejit` can populate a bounded set of regions before workers fork. Shared code reads a caller-provided frame. Mutable values and execution counters belong to the request.
+
+## 5. Processes and I/O
+
+[zygote.cpp](../src/zygote.cpp) separates the owner process, single-threaded dispatcher and per-request worker. The dispatcher watches the owner pipe and child process groups. Loaded code can remain shared by copy-on-write. The [standalone client](../src/ipc_cli.cpp) has no VM dependency.
+
+[tasks.cpp](../src/tasks.cpp) schedules timers, stackful fibers and threads. [net.cpp](../src/net.cpp) handles loopback sockets. Readiness snapshots carry a generation with each slot so descriptor reuse cannot transfer a stale event to a new connection. [os.cpp](../src/os.cpp) tracks child groups and pipes. The dispatcher acknowledges external intents before execution and retains a bounded [effect history](ZYGOTE_IPC.md).
+
+## 6. Startup and measurement
+
+On glibc with GNU BFD ld, the standalone CLI groups startup, IPC and common execution paths using [cli-text.ld](../src/cli-text.ld), [cli-data.ld](../src/cli-data.ld) and [cli-optional.ld](../src/cli-optional.ld). Unmatched functions retain the default layout. The static library uses its host's layout. Optional math entry points can be loaded on demand.
+
+After preload, the Linux launcher and dispatcher each release clean, reloadable pages of the main executable once. Writable segments, relocated data, dynamic libraries and generated code remain intact. Later page faults count toward request latency. Compare a plain build with `make OUT=build/plain CLI_LAYOUT=0 LAZY_MATH=0`.
+
+The [measurements](../results/README.md) distinguish a fresh process's maximum RSS from the sum of idle service PSS. The latter apportions shared pages. Neither metric is a limit on the aggregate memory of concurrent jobs.

@@ -1,0 +1,7 @@
+fn fib(n) {
+    if (n < 2) return n
+    return fib(n - 2) + fib(n - 1)
+}
+let n = arg()
+if (n == nil) n = 20
+print(fib(n))
