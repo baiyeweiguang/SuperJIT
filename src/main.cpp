@@ -59,7 +59,7 @@ int cli(int argc, char** argv) {
           "  --timeout-ms N --output-bytes N --fuel N --jit-threshold N");
       return 0;
     } else if (a == "--version") {
-      puts("superjit 0.3.0");
+      puts("superjit 0.4.0");
       return 0;
     } else if (a == "--check")
       option("check", "true");
