@@ -633,7 +633,7 @@ std::unique_ptr<NativeLoop> NativeLoop::compile(const Function& fn, U head,
           weights[j - plan->head] =
               std::min(4096u, weights[j - plan->head] * 8);
     }
-    std::vector<std::pair<U, Variable*>> scores;
+    U scores[kVars] = {};
     for (auto& v : plan->vars) {
       if (v.ref.type == Type::Array) continue;
       U score = 0;
@@ -644,16 +644,31 @@ std::unique_ptr<NativeLoop> NativeLoop::compile(const Function& fn, U head,
                       : (x.op == Op::Load || x.op == Op::Store)))
           score += weights[i - plan->head];
       }
-      scores.emplace_back(score, &v);
+      scores[v.ref.slot] = score;
     }
-    std::stable_sort(scores.begin(), scores.end(),
-                     [](auto a, auto b) { return a.first > b.first; });
-    for (U i = 0; i < scores.size(); i++) scores[i].second->ref.slot = i;
+    // At most 64 scalar slots. Rank by score and original slot without
+    // allocating a sort buffer or moving variables referenced by the plan.
+    for (auto& v : plan->vars) {
+      if (v.ref.type == Type::Array) continue;
+      U old = v.ref.slot, rank = 0;
+      for (U j = 0; j < plan->slots; ++j)
+        rank +=
+            scores[j] > scores[old] || (scores[j] == scores[old] && j < old);
+      v.ref.slot = rank;
+    }
     reemit = true;
   }
   if (reemit) {
     code.clear();
     Compiler lowered{*plan, c.fn, locals, ctx, {code}, {}, {}, {}, {}};
+    // Keep capacity, but discard all discovery offsets and flow facts.
+    c.points.clear();
+    c.jumps.clear();
+    c.exits.clear();
+    lowered.points.swap(c.points);
+    lowered.jumps.swap(c.jumps);
+    lowered.exits.swap(c.exits);
+    lowered.stack.swap(c.stack);
     if (!lowered.translate()) return {};
   }
   if (trace)

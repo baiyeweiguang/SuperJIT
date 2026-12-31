@@ -3,6 +3,8 @@
    placement hints never remove a feature or change segment permissions. */
 SECTIONS {
  .sj_optional : {
+   /* Numeric loop compilation is cold for startup and interpreter-only runs. */
+   *native_loop.o(.text .text._Z*)
    *functions.o(.text.*construct* .text.*member_call* .text.*function_value* .text.*call_value* .text.*apply*)
    *compiler.o(.text.*Parser8external* .text.*Parser17class_declaration*
                .text.*Parser5ctype* .text.*Parser6unpack*
