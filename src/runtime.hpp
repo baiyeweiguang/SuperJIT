@@ -44,6 +44,7 @@ struct Unit {
   std::map<std::string, uint32_t, std::less<>> symbols;
   std::vector<Binding> calls;
   std::vector<Ins> constants;
+  std::vector<std::vector<uint32_t>> records;
   size_t instructions = 0;
   const RegionJit* prepared = nullptr;
   bool pinned = false;
@@ -84,6 +85,7 @@ struct Runtime {
   size_t pending_effect_bytes = 0;
   EffectSeries series;
   unsigned gc_count = 0;
+  size_t code_bytes = 0, position_bytes = 0;
   uint64_t steps = 0;
   RegionJit jit;
   friend struct TaskState;

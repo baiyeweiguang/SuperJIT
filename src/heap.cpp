@@ -250,6 +250,8 @@ struct Heap::Storage {
 
   // Weak handles, cleared on every sweep. Collisions only cost a cache miss.
   std::array<Word, 32> layouts{};
+  const void* last_descriptor = nullptr;
+  Word last_shape = 0;
   std::array<Word, 27> free_heads{};  // word index + 1, zero means empty
 
   explicit Storage(std::size_t bytes)
@@ -682,6 +684,7 @@ struct Heap::Storage {
       if (layout && (!reclaim_unmarked || !(words[layout - 1] & mark_bit)))
         layout = 0;
     fields.fill({});
+    last_descriptor = nullptr;
     Word previous_end = 0;
     live = 0;
     for (Word i = 0; i < end;) {
@@ -858,9 +861,26 @@ Value Heap::number(Text s) {
   return impl->text(Kind::Number, s);
 }
 Value Heap::array() { return impl->sequence(Kind::Array); }
-Value Heap::record(std::span<const Value> pairs) {
+// The descriptor belongs to an immutable linked module. Its cached
+// heap layout is weak and expires on every sweep.
+Value Heap::fixed_record(const void* descriptor,
+                         std::span<const Value> values) {
+  auto& s = *impl;
+  if (descriptor != s.last_descriptor) return {};
+  Word i = s.claim(1 + Word(values.size()));
+  s.words[i] = s.last_shape;
+  for (Word j = 0; j < values.size(); j++) s.words[i + 1 + j] = values[j].bits;
+  return ref(i);
+}
+Value Heap::record(std::span<const Value> pairs, const void* descriptor) {
   if (pairs.size() % 2) invalid();
-  if (auto r = impl->compact(pairs); r.bits) return r;
+  if (auto r = impl->compact(pairs); r.bits) {
+    if (descriptor) {
+      impl->last_descriptor = descriptor;
+      impl->last_shape = impl->words[index_of(r)];
+    }
+    return r;
+  }
   auto r = object();
   for (size_t i = 0; i < pairs.size(); i += 2)
     set(r, as_string(pairs[i]), pairs[i + 1]);
@@ -1235,6 +1255,53 @@ Value Heap::value_at(Value obj, std::size_t pos) const {
   }
   if (pos >= length(impl->words[i])) bounds();
   return {impl->words[impl->words[i + 1] + pos * 2 + 1]};
+}
+// Borrow a bounded run of whole records. No GC or callbacks until commit.
+// The ordinary allocator chooses a free block or the uncommitted tail.
+Heap::RecordSpace Heap::reserve_records(const void* descriptor,
+                                        size_t until_gc) {
+  auto& s = *impl;
+  if (descriptor != s.last_descriptor || until_gc <= used()) return {};
+  Word stride = record_fields(s.last_shape) + 1;
+  Word room = s.room() - s.end;
+  if (s.bins) {
+    auto largest = std::bit_width(s.bins) - 1;
+    auto block = s.words[s.free_heads[largest] - 1];
+    if (block >= stride) room = block;
+  }
+  auto count = std::min<size_t>(
+      {512, room / stride, (until_gc - used()) / (4 * stride)});
+  if (!count) return {};
+  Word n = Word(count) * stride;
+  auto peak = s.peak;
+  Word first = s.claim(n);
+  --s.allocations;
+  s.live -= n;
+  s.peak = peak;
+  return {s.words.get(), first * 4, (first + n) * 4, first * 4, s.last_shape};
+}
+size_t Heap::commit_records(const RecordSpace& space) {
+  auto& s = *impl;
+  Word n = (space.cursor - space.start) / 4;
+  Word count = n / (record_fields(space.shape) + 1);
+  s.allocations += count;
+  s.charge(n);
+  if (space.cursor != space.bound)
+    s.free_range(space.cursor / 4, (space.bound - space.cursor) / 4);
+  return count;
+}
+
+Heap::RecordView Heap::record_view(Value obj) const {
+  auto i = index_of(obj);
+  if ((obj.bits & 3) || i >= impl->end || tag(impl->words[i]) != record_tag)
+    return {};
+  return {impl->words.get(), impl->words[i]};
+}
+uint32_t Heap::field_offset(Value obj, const std::string& key) const {
+  if (!record_view(obj).words) return 0;
+  auto i = index_of(obj);
+  auto slot = impl->find(i, key);
+  return slot ? Word(slot - (impl->words.get() + i)) : 0;
 }
 Heap::RealArena Heap::real_arena() const {
   // A handle minus four is the byte offset of its header. Reserve two

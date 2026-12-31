@@ -36,8 +36,11 @@ class RegionJit {
   // False means the function is structurally ineligible for this activation.
   bool recurse(const Unit& unit, uint32_t id, Heap& heap,
                std::vector<Value>& stack, size_t& base, uint32_t& pc,
-               std::vector<Continuation>& callers, unsigned threshold);
-  uint64_t recursive_calls = 0;
+               std::vector<Continuation>& callers, unsigned threshold,
+               size_t until_gc, bool lookup_only = false);
+  uint64_t guard_exits = 0, budget_exits = 0, depth_exits = 0;
+  uint64_t native_allocations = 0, record_calls = 0, recursive_calls = 0,
+           mapped = 0, scratch_bytes = 0, recursive_exits = 0;
   bool dump_jit = false, dump_ir = false;
   std::uint64_t prepared_runs = 0;
   std::uint64_t bytes = 0, runs = 0, compiles = 0, steps = 0, instructions = 0;

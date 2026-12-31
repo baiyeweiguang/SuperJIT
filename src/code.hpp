@@ -106,7 +106,26 @@ struct Function {
   uint32_t arity = 0, locals = 0;
   bool exported = false;
   std::vector<Ins> code;
-  std::vector<Loc> locs;  // per instruction
+  std::vector<Loc> locs;
+  // Builders and the cache codec use wide operands. Linked functions use
+  // fixed-stride words and a lossless tail for uncommon large operands.
+  std::vector<uint32_t> packed;
+  std::vector<uint8_t> positions;
+  uint32_t size = 0;
+  size_t count() const { return packed.empty() ? code.size() : size; }
+  Ins op(size_t pc) const {
+    if (packed.empty()) return code[pc];
+    uint32_t x = packed[pc];
+    if ((x & 255) == 255) {
+      auto off = x >> 8;
+      auto h = packed[off];
+      return {Op(h & 255), uint8_t(h >> 8), uint16_t(h >> 16), packed[off + 1]};
+    }
+    return {Op(x & 255), uint8_t((x >> 8) & 3), uint16_t((x >> 10) & 63),
+            x >> 16};
+  }
+  void freeze();
+  Loc location(size_t pc) const;
   uint32_t min_arity = 0;
   Flavor flavor = Flavor::Plain;
   std::vector<Capture> captures;

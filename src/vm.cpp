@@ -86,6 +86,16 @@ string Runtime::stats() const {
          ",\"gc_count\":" + to_string(gc_count) + ",\"stack_capacity_bytes\":" +
          to_string(stack.capacity() * sizeof(Value)) +
          ",\"jit_bytes\":" + to_string(jit.bytes) +
+         ",\"vm_code_bytes\":" + to_string(code_bytes) +
+         ",\"vm_position_bytes\":" + to_string(position_bytes) +
+         ",\"jit_mapped_bytes\":" + to_string(jit.mapped) +
+         ",\"jit_scratch_bytes\":" + to_string(jit.scratch_bytes) +
+         ",\"jit_recursive_exits\":" + to_string(jit.recursive_exits) +
+         ",\"jit_guard_exits\":" + to_string(jit.guard_exits) +
+         ",\"jit_depth_exits\":" + to_string(jit.depth_exits) +
+         ",\"jit_budget_exits\":" + to_string(jit.budget_exits) +
+         ",\"jit_record_calls\":" + to_string(jit.record_calls) +
+         ",\"jit_record_allocations\":" + to_string(jit.native_allocations) +
          ",\"jit_runs\":" + to_string(jit.runs) +
          ",\"jit_instructions\":" + to_string(jit.instructions) +
          ",\"jit_iterations\":" + to_string(jit.steps) +
@@ -99,6 +109,12 @@ string Runtime::stats() const {
 }
 Value Runtime::init(const Unit* u) {
   if (instances.contains(u)) return {};
+  // Errors may be serialized after the entry module has unwound.
+  for (auto& f : u->module.functions) {
+    code_bytes += f.packed.capacity() * 4 + f.code.capacity() * sizeof(Ins);
+    position_bytes += f.positions.capacity() + f.locs.capacity() * sizeof(Loc);
+  }
+
   for (auto dep : u->deps) init(dep);
   auto& g = u->module.globals;
   auto it = instances
@@ -200,16 +216,16 @@ static double evaluate_real(Op op, double a, double b) {
 // leave the arguments untouched so invoke() can perform full field dispatch.
 static bool project(Heap& heap, const Unit& unit, const Function& fn, Args args,
                     uint64_t& steps, Value& result) {
-  const auto& code = fn.code;
-  if (code.size() > 24 || fn.arity != args.size() || fn.variadic ||
+  const auto& code = fn;
+  if (code.count() > 24 || fn.arity != args.size() || fn.variadic ||
       fn.flavor != Flavor::Plain || !fn.captures.empty() ||
-      (steps & 255) + code.size() >= 256)
+      (steps & 255) + code.count() >= 256)
     return false;
   Value v;
   bool live = false;
   uint32_t pc = 0, cost = 0;
-  while (pc < code.size()) {
-    auto ins = code[pc++];
+  while (pc < code.count()) {
+    auto ins = code.op(pc++);
     ++cost;
     switch (ins.op) {
       case Op::Load:
@@ -232,9 +248,9 @@ static bool project(Heap& heap, const Unit& unit, const Function& fn, Args args,
           live = true;
           break;
         }
-        if (pc + 1 >= code.size()) return false;
-        auto cmp = code[pc++].op;
-        auto jump = code[pc++];
+        if (pc + 1 >= code.count()) return false;
+        auto cmp = code.op(pc++).op;
+        auto jump = code.op(pc++);
         if ((cmp != Op::Eq && cmp != Op::Ne) ||
             (jump.op != Op::JumpFalse && jump.op != Op::JumpTrue) ||
             jump.a < pc)
@@ -307,7 +323,7 @@ Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
   uint32_t rejected = UINT32_MAX;
   bool try_recursive = opt.jit && !opt.fuel;
   auto trap = [&](Issue& err) {
-    auto pos = fn.locs[pc - 1];
+    auto pos = fn.location(pc - 1);
     if (err.path.empty()) {
       err.loc = pos;
       err.path = u.module.path;
@@ -318,7 +334,7 @@ Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
       for (auto it = callers.rbegin();
            it != callers.rend() && err.trace.size() < 64; ++it)
         err.trace.push_back(fn.name + "@" + u.module.path + ":" +
-                            to_string(fn.locs[it->pc - 1].line));
+                            to_string(fn.location(it->pc - 1).line));
       throw err;
     }
     auto handler = handlers.back();
@@ -336,8 +352,17 @@ Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
     push(v);
     pc = handler.pc;
   };
-  while (pc < fn.code.size()) {
-    auto op = fn.code[pc++];
+  // Reuse an existing recursive entry for calls made from another function.
+  // Cold functions never allocate a site here.
+  if (try_recursive && jit.recursive_calls && nargs == fn.arity &&
+      !closure.bits && fn.flavor == Flavor::Plain && !fn.variadic) {
+    auto prior = jit.runs;
+    jit.recurse(u, fid, h, stack, base, pc, callers, opt.threshold, next_gc,
+                true);
+    if (jit.runs != prior) tick();
+  }
+  while (pc < fn.count()) {
+    auto op = fn.op(pc++);
     auto a = op.a;
     ++steps;
     try {
@@ -363,8 +388,8 @@ Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
         case Op::Load:
         case Op::Global: {
           Value v = op.op == Op::Load ? stack[base + a] : inst.globals[a];
-          if (!opt.fuel && (steps & 255) != 255 && pc < fn.code.size()) {
-            auto next = fn.code[pc];
+          if (!opt.fuel && (steps & 255) != 255 && pc < fn.count()) {
+            auto next = fn.op(pc);
             if (next.op == Op::Load || next.op == Op::Global) {
               push(v);
               v = next.op == Op::Load ? stack[base + next.a]
@@ -379,12 +404,12 @@ Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
           }
           // A nil comparison cannot call user code. Fuse the branch only
           // when its complete sequence fits in this polling window.
-          if (!opt.fuel && (steps & 255) <= 251 && pc + 2 < fn.code.size() &&
-              fn.code[pc].op == Op::Null) {
-            auto cmp = fn.code[pc + 1].op;
+          if (!opt.fuel && (steps & 255) <= 251 && pc + 2 < fn.count() &&
+              fn.op(pc).op == Op::Null) {
+            auto cmp = fn.op(pc + 1).op;
             if (cmp == Op::Eq || cmp == Op::Ne) {
               bool yes = (!v.bits) == (cmp == Op::Eq);
-              auto branch = fn.code[pc + 2];
+              auto branch = fn.op(pc + 2);
               if (branch.op == Op::JumpFalse || branch.op == Op::JumpTrue) {
                 pc = yes == (branch.op == Op::JumpTrue) ? branch.a : pc + 3;
                 steps += 3;
@@ -402,8 +427,8 @@ Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
           stack[base + a] = stack.back();
           // A statement discards its assignment result. Fold the pop only
           // inside the current polling window, charging both instructions.
-          if (!opt.fuel && (steps & 255) != 255 && pc < fn.code.size() &&
-              fn.code[pc].op == Op::Pop) {
+          if (!opt.fuel && (steps & 255) != 255 && pc < fn.count() &&
+              fn.op(pc).op == Op::Pop) {
             ++pc;
             ++steps;
             pop();
@@ -427,6 +452,22 @@ Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
           break;
         case Op::Array:
         case Op::Object: {
+          if (op.op == Op::Object && op.flags == 1) {
+            const auto& keys = u.records.at(a);
+            auto values = Args(stack).last(keys.size());
+            Value obj = h.fixed_record(&keys, values);
+            if (!obj.bits) {
+              Value pairs[62];
+              for (size_t j = 0; j < keys.size(); ++j) {
+                pairs[2 * j] = literal(h, inst, keys[j]);
+                pairs[2 * j + 1] = values[j];
+              }
+              obj = h.record(Args(pairs, keys.size() * 2), &keys);
+            }
+            stack.resize(stack.size() - keys.size());
+            push(obj);
+            break;
+          }
           bool arr = op.op == Op::Array;
           size_t start = stack.size() - a * (arr ? 1 : 2);
           Value o = arr ? h.array() : h.record(Args(stack).subspan(start));
@@ -614,7 +655,7 @@ Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
                 if (try_recursive && nargs == fn.arity) {
                   auto prior = jit.runs;
                   try_recursive = jit.recurse(u, fid, h, stack, base, pc,
-                                              callers, opt.threshold);
+                                              callers, opt.threshold, next_gc);
                   if (prior != jit.runs) tick();
                 }
                 continue;
@@ -740,8 +781,8 @@ Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
             double x, y;
             if (!h.read_real(left, x) || !h.read_real(right, y)) goto general;
             auto v = evaluate_real(op.op, x, y);
-            while (pc < fn.code.size() && (steps & 255) != 255) {
-              auto load = fn.code[pc];
+            while (pc < fn.count() && (steps & 255) != 255) {
+              auto load = fn.op(pc);
               // In a nested expression the previous operand can already
               // be on the stack. Do not consume a local or another frame.
               if (load.op >= Op::Add && load.op <= Op::Div &&
@@ -757,8 +798,8 @@ Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
                 ++steps;
                 continue;
               }
-              if (pc + 1 >= fn.code.size() || (steps & 255) == 254) break;
-              auto arithmetic = fn.code[pc + 1].op;
+              if (pc + 1 >= fn.count() || (steps & 255) == 254) break;
+              auto arithmetic = fn.op(pc + 1).op;
               if (arithmetic < Op::Add || arithmetic > Op::Div) break;
               Value more;
               if (load.op == Op::Load)

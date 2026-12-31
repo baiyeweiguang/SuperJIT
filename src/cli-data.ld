@@ -2,6 +2,7 @@
     Preserve native segment permissions, RELRO and the default unwind tables. */
 SECTIONS {
  .sj_const : {
+   *native_loop.o(.rodata*)
    *zygote.o(.rodata*) *heap.o(.rodata*) *main.o(.rodata*) *engine.o(.rodata*) *imports.o(.rodata*)
    *compiler.o(.rodata*) *vm.o(.rodata*) *builtins.o(.rodata*) *numeric.o(.rodata*)
    *floating_from_chars.o(.rodata*)

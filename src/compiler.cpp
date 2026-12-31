@@ -544,6 +544,7 @@ class Parser {
     Items group;
     Shape fields;
     bool dynamic_keys = false;
+    std::vector<uint32_t> keys;
     auto pack = [&] {
       if (group.count || !group.spread) {
         emit(make, p, group.count);
@@ -594,7 +595,7 @@ class Parser {
             error(key.loc, "expected object key");
           auto field = intern(key.kind == Kind::Quoted ? unquote(key)
                                                        : std::string(key.text));
-          emit(Op::String, key.loc, field);
+          keys.push_back(emit(Op::String, key.loc, field));
           Text type;
           if (accept(":"))
             type = value().type;
@@ -616,6 +617,8 @@ class Parser {
         if (fields[i - 1].first == fields[i].first)
           error(p, "duplicate object key " + module.strings[fields[i].first],
                 "E_NAME");
+      if (keys.size() <= 31)
+        for (auto at : keys) fn().code[at].flags = 4;
       shapes.push_back(std::move(fields));
       group.shape = uint32_t(shapes.size());
     }
@@ -744,7 +747,10 @@ class Parser {
       bool array = first.text == "[";
       Op make = array ? Op::Array : Op::Object;
       auto list = items(array ? "]" : "}", make, first.loc, true);
-      if (!list.spread) emit(make, first.loc, list.count);
+      if (!list.spread) {
+        auto at = emit(make, first.loc, list.count);
+        if (!array && list.shape && list.count <= 31) fn().code[at].flags = 4;
+      }
       Expr result{first.loc,
                   array ? (list.spread ? Text("array") : array_of(list.element))
                         : Text("object")};

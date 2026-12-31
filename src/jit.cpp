@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 #include "native_loop.hpp"
 #include "runtime.hpp"
@@ -290,19 +291,77 @@ struct Variable {
   }
 };
 
+// A pool is private to one executing VM or an unpublished preload image.
+// No native code runs during installation. Published images are immutable.
+struct CodePages {
+  struct Block {
+    void* base;
+    size_t size, used;
+  };
+  std::vector<Block> pages;
+  ~CodePages() {
+    for (auto b : pages) munmap(b.base, b.size);
+  }
+  void* install(const std::vector<uint8_t>& code, RegionJit& jit) {
+    if (code.empty() || code.size() > 16384) return nullptr;
+    const size_t n = (code.size() + 15) & ~size_t(15);
+    Block* block = nullptr;
+    for (auto& b : pages)
+      if (b.size - b.used >= n) {
+        block = &b;
+        break;
+      }
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS, prot = PROT_READ | PROT_WRITE;
+#if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
+    if (!pthread_jit_write_protect_supported_np()) return nullptr;
+    flags |= MAP_JIT;
+    prot |= PROT_EXEC;
+#endif
+    if (!block) {
+      size_t page = getpagesize(), len = (n + page - 1) / page * page;
+      pages.push_back({});
+      void* mem = mmap(nullptr, len, prot, flags, -1, 0);
+      if (mem == MAP_FAILED) {
+        pages.pop_back();
+        return nullptr;
+      }
+      block = &pages.back();
+      *block = {mem, len, 0};
+      jit.mapped += len;
+    }
+    auto dst = static_cast<char*>(block->base) + block->used;
+#if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
+    pthread_jit_write_protect_np(0);
+    std::memcpy(dst, code.data(), code.size());
+    pthread_jit_write_protect_np(1);
+#else
+    if (block->used && mprotect(block->base, block->size, prot)) return nullptr;
+    std::memcpy(dst, code.data(), code.size());
+    if (mprotect(block->base, block->size, PROT_READ | PROT_EXEC)) {
+      if (block->used)
+        throw std::runtime_error("cannot restore executable page");
+      munmap(block->base, block->size);
+      jit.mapped -= block->size;
+      pages.pop_back();
+      return nullptr;
+    }
+#endif
+    __builtin___clear_cache(dst, dst + code.size());
+    block->used += n;
+    if (jit.dump_jit && jit.dump_ir) {
+      std::fprintf(stderr, "jit code %llu %zu ",
+                   (unsigned long long)jit.compiles, code.size());
+      for (auto byte : code) std::fprintf(stderr, "%02x", unsigned(byte));
+      std::fputc('\n', stderr);
+    }
+    return dst;
+  }
+};
 struct Region {
   std::vector<Variable> variables;
   U instructions = 0;
   std::unique_ptr<NativeLoop> numeric;
   void* memory = nullptr;
-  std::size_t mapped = 0;
-
-  Region() = default;
-  Region(const Region&) = delete;
-  Region& operator=(const Region&) = delete;
-  ~Region() {
-    if (memory) munmap(memory, mapped);
-  }
 
   Variable* variable(const Ins& ins) {
     bool global = ins.op == Op::Global || ins.op == Op::SetGlobal;
@@ -324,8 +383,8 @@ struct Region {
     bool condition = false;
     a.begin();
     while (pc != back) {
-      if (pc >= fn.code.size() || ++instructions >= max_program) return false;
-      const auto& ins = fn.code[pc++];
+      if (pc >= fn.count() || ++instructions >= max_program) return false;
+      const auto& ins = fn.op(pc++);
       auto op = ins.op;
       switch (op) {
         case Op::Int:
@@ -373,8 +432,8 @@ struct Region {
         case Op::Le:
         case Op::Gt:
         case Op::Ge: {
-          if (condition || depth != 2 || pc >= fn.code.size()) return false;
-          auto branch = fn.code[pc++].op;
+          if (condition || depth != 2 || pc >= fn.count()) return false;
+          auto branch = fn.op(pc++).op;
           if (branch != Op::JumpTrue && branch != Op::JumpFalse) return false;
           ++instructions;
           a.load(stack[0]);
@@ -460,34 +519,6 @@ struct Region {
                      Trace::show(variables[i].next).c_str());
   }
 
-  bool install(const std::vector<std::uint8_t>& code) {
-    if (code.empty() || code.size() > 16384) return false;
-    // mmap returns an aligned base. mprotect and munmap cover all pages
-    // intersecting this byte range, including the final partial page.
-    mapped = code.size();
-    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
-    int prot = PROT_READ | PROT_WRITE;
-#if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
-    if (!pthread_jit_write_protect_supported_np()) return false;
-    flags |= MAP_JIT;
-    prot |= PROT_EXEC;
-#endif
-    void* p = mmap(nullptr, mapped, prot, flags, -1, 0);
-    if (p == MAP_FAILED) return false;
-    memory = p;
-#if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
-    pthread_jit_write_protect_np(0);
-    std::memcpy(p, code.data(), code.size());
-    pthread_jit_write_protect_np(1);
-#else
-    std::memcpy(p, code.data(), code.size());
-    if (mprotect(p, mapped, PROT_READ | PROT_EXEC) != 0) return false;
-#endif
-    auto start = static_cast<char*>(p);
-    __builtin___clear_cache(start, start + code.size());
-    return true;
-  }
-
   bool inputs(std::span<Value> locals, std::span<Value> globals,
               I* frame) const {
     for (U i = 0; i < variables.size(); ++i) {
@@ -503,11 +534,13 @@ struct Region {
 // frame mirrors the VM locals and expression stack, including live operands
 // across a self-call. The last four words hold control and accounting data.
 // There are no native calls, allocated objects or embedded heap pointers.
-constexpr U width = 32, frames = 32, limit = 28, work = 29, resume = 30,
-            calls = 31;
+constexpr U width = 32, frames = 32, limit = 28;
 constexpr I empty = INT32_MIN, buffer = INT32_MIN + 1;
 struct Recursive {
   const Function* fn;
+  U stride = width, high = 0, layout = UINT32_MAX;
+  // Symbol/offset pairs, never pointers into the managed heap.
+  std::vector<std::pair<U, U>> fields;
   unsigned heat = 0;
   bool rejected = false, array = false;
   std::unique_ptr<Region> region;
@@ -524,6 +557,67 @@ struct Recursive {
 // The first argument points at the current frame, the second at frame zero.
 // The remaining arguments are a checked int buffer and its element count.
 struct Body : Assembler {
+  U stride = width;
+  // A private call returns its result in x2/rax. Carry propagates a
+  // side exit up the bounded hardware call chain without replaying stores.
+  U call() {
+#if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
+    word(0xf81f0ffe);  // str x30,[sp,#-16]!
+    U at = pos();
+    word(0x94000000);
+    word(0xf84107fe);  // ldr x30,[sp],#16
+#else
+    byte(0xe8);
+    U at = pos();
+    word(0);
+#endif
+    return at;
+  }
+  void target(U at, U dest) {
+#if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
+    patch(at, 0x94000000 | (((dest - at) >> 2) & 0x3ffffff));
+#else
+    patch(at, dest - at - 4);
+#endif
+  }
+  void return_value(bool fail) {
+#if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
+    word(fail ? 0x6b1f03ff : 0xab1f03ff);  // adds xzr,xzr,xzr clears carry
+    word(0xd65f03c0);
+#else
+    emit({fail ? 0xf9u : 0xf8u, 0xc3});
+#endif
+  }
+  U failed() {
+#if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
+    leave_if(2);
+#else
+    leave_if(0x82);
+#endif
+    return take();
+  }
+  U wrapper() {
+    entry();
+    U start = call(), skip = failed();
+    store(0);
+    put(stride - 2, 0);
+    link(skip, pos());
+    finish_body();
+    target(start, pos());
+    return pos();
+  }
+  void invoke(U start) {
+    descend();
+    target(call(), start);
+#if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
+    word(0x54000043);
+    word(0xd65f03c0);  // b.cc +8; ret
+#else
+    emit({0x73, 1, 0xc3});
+#endif
+    ascend();
+  }
+
   void emit(std::initializer_list<U> bytes) {
     for (auto x : bytes) byte(x);
   }
@@ -567,14 +661,9 @@ struct Body : Assembler {
   }
   void descend() {
     word(0x110004e7);
-    word(0x91020000);  // ++calls, frame += 128
+    word(0x91000000 | (stride << 12));
   }
-  void ascend() { word(0xd1020000); }
-  U root() {
-    word(0xeb01001f);
-    leave_if(0);
-    return take();
-  }
+  void ascend() { word(0xd1000000 | (stride << 12)); }
   void budget() {
     word(0x714004ff);
     leave_if(2);
@@ -585,8 +674,8 @@ struct Body : Assembler {
     word(write ? 0xb8225883 : 0xb8a25882);
   }
   void finish_body() {
-    word(0xb9000026 | (work << 10));
-    word(0xb9000027 | (calls << 10));
+    word(0xb9000026 | ((stride - 3) << 10));
+    word(0xb9000027 | ((stride - 1) << 10));
     word(0xd65f03c0);
   }
 #else
@@ -603,14 +692,9 @@ struct Body : Assembler {
   }
   void descend() {
     emit({0x41, 0xff, 0xc3, 0x48, 0x81, 0xc7});
-    word(128);
+    word(stride * 4);
   }
-  void ascend() { emit({0x48, 0x83, 0xc7, 0x80}); }
-  U root() {
-    emit({0x48, 0x39, 0xf7});
-    leave_if(0x84);
-    return take();
-  }
+  void ascend() { emit({0x48, 0x83, 0xc7, (256 - stride * 4) & 255}); }
   void budget() {
     emit({0x41, 0x81, 0xfb});
     word(max_trips);
@@ -625,16 +709,353 @@ struct Body : Assembler {
       emit({0x49, 0x63, 0x04, 0x80});
   }
   void finish_body() {
-    emit({0x44, 0x89, 0x56, work * 4, 0x44, 0x89, 0x5e, calls * 4, 0xc3});
+    emit({0x44, 0x89, 0x56, (stride - 3) * 4, 0x44, 0x89, 0x5e,
+          (stride - 1) * 4, 0xc3});
   }
 #endif
 };
 
+// Tagged record operations use the same bounded calls and exits as integer
+// recursion. x4/r8 is the arena; w5/ecx is the current shape. Only valid VM
+// values enter these frames. Reject every non-reference tag before a load.
+struct RecordBody : Body {
+  void field(U slot, bool write) {
+#if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
+    word(0x7201085f);
+    leave_if(1);  // high bit or either low tag bit
+    word(0x7100005f);
+    leave_if(0);
+    word(0x8b224088);
+    word(0xb85fc109);
+    word(0x6b05013f);
+    leave_if(1);
+    word((write ? 0xb9000103u : 0xb9400102u) | ((slot - 1) << 10));
+    if (write) word(0x2a0303e2);
+#else
+    byte(0xa9);
+    word(0x80000003);
+    leave_if(0x85);
+    emit({0x85, 0xc0});
+    leave_if(0x84);
+    emit({0x41, 0x39, 0x4c, 0x00, 0xfc});
+    leave_if(0x85);
+    if (write)
+      emit({0x41, 0x89, 0x54, 0, 4 * (slot - 1), 0x89, 0xd0});
+    else
+      emit({0x41, 0x8b, 0x44, 0, 4 * (slot - 1)});
+#endif
+  }
+  void not_nil() {
+#if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
+    word(0x7100005f);
+    leave_if(0);
+#else
+    emit({0x85, 0xc0});
+    leave_if(0x84);
+#endif
+  }
+  void test_nil(bool eq) {
+#if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
+    word(0xf100007f);
+    leave_if(1);
+    word(0x7100005f);
+    word(eq ? 0x1a9f17e2 : 0x1a9f07e2);
+    word(0x531e7442);
+    word(0x32010042);
+#else
+    emit({0x85, 0xd2});
+    leave_if(0x85);
+    emit({0x85, 0xc0, 0x0f, eq ? 0x94u : 0x95u, 0xc0, 0x0f, 0xb6, 0xc0, 0xc1,
+          0xe0, 2, 0x0d});
+    word(0x80000000);
+#endif
+  }
+  U condition(bool yes) {
+    // Only nil and false (0x80000000) become zero after this shift.
+#if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
+    word(0x2b020042);
+    leave_if(yes ? 1 : 0);
+#else
+    emit({0x01, 0xc0});
+    leave_if(yes ? 0x85 : 0x84);
+#endif
+    return take();
+  }
+  void construct(U first, U n) {
+    static_assert(offsetof(Heap::RecordSpace, cursor) == 8 &&
+                  offsetof(Heap::RecordSpace, bound) == 12);
+    // cursor and bound are byte offsets into the word arena. Guard before
+    // the first store, then publish exactly one fully initialized record.
+#if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
+    word(0xb9400882);
+    word(0xb9400c83);
+    word(0x6b03005f);
+    leave_if(2);
+    word(0xf9400088);
+    word(0x8b224108);
+    word(0xb9000105);
+    for (U j = 0; j < n; j++) {
+      word(0xb9400003 | ((first + j) << 10));
+      word(0xb9000103 | ((1 + j) << 10));
+    }
+    word(0x11000043 | ((n + 1) << 12));
+    word(0xb9000883);
+    word(0x11001042);
+#else
+    emit({0x41, 0x8b, 0x40, 8, 0x41, 0x3b, 0x40, 12});
+    leave_if(0x83);
+    emit({0x4d, 0x8b, 0x08, 0x41, 0x89, 0x0c, 0x01});
+    for (U j = 0; j < n; j++) {
+      emit({0x8b, 0x57, (first + j) * 4, 0x41, 0x89, 0x54, 0x01, (j + 1) * 4});
+    }
+    emit({0x41, 0x81, 0x40, 8});
+    word(4 * (n + 1));
+    emit({0x83, 0xc0, 4});
+#endif
+  }
+  void tagged_math(Op op) {
+#if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
+    word(0x7200005f);
+    leave_if(0);
+    word(0x7200007f);
+    leave_if(0);
+    if (op == Op::Gt) {
+      word(0xeb03005f);
+      word(0x1a9fd7e2);
+      word(0x531e7442);
+      word(0x32010042);
+      return;
+    }
+    if (op == Op::Add) {
+      word(0xd1000442);
+      word(0x8b030042);
+    } else {
+      word(0xcb030042);
+      word(0x91000442);
+    }
+    word(0x93407c43);
+    word(0xeb03005f);
+    leave_if(1);
+#else
+    emit({0xa8, 1});
+    leave_if(0x84);
+    emit({0xf6, 0xc2, 1});
+    leave_if(0x84);
+    if (op == Op::Gt) {
+      emit({0x39, 0xd0, 0x0f, 0x9f, 0xc0, 0x0f, 0xb6, 0xc0, 0xc1, 0xe0, 2,
+            0x0d});
+      word(0x80000000);
+      return;
+    }
+    if (op == Op::Add)
+      emit({0x48, 0x8d, 0x44, 0x10, 0xff});
+    else
+      emit({0x48, 0x29, 0xd0, 0x48, 0xff, 0xc0});
+    emit({0x48, 0x63, 0xd0, 0x48, 0x39, 0xd0});
+    leave_if(0x85);
+#endif
+  }
+};
+
+// Inline a pure projection, including a nil-default branch on its non-nil
+// path. A missing value exits before the call, so the VM chooses the default.
+bool projection(const Function& f, U& symbol, U& cost) {
+  if (f.arity != 1 || f.variadic || !f.captures.empty() ||
+      f.flavor != Flavor::Plain || f.count() < 3 || f.op(0).op != Op::Load ||
+      f.op(0).a || f.op(1).op != Op::Field)
+    return false;
+  symbol = f.op(1).a;
+  if (f.op(2).op == Op::Return) {
+    cost = 3;
+    return true;
+  }
+  if (f.count() < 10 || f.op(2).op != Op::Null || f.op(3).op != Op::Eq ||
+      f.op(4).op != Op::JumpFalse || f.op(4).a != 7 || f.op(7).op != Op::Load ||
+      f.op(7).a || f.op(8).op != Op::Field || f.op(8).a != symbol ||
+      f.op(9).op != Op::Return)
+    return false;
+  cost = 8;
+  return true;
+}
+
+bool compile_record(Recursive& r, const Unit& u, U id, RecordBody& a,
+                    Heap& heap, Value first) {
+  const auto& f = *r.fn;
+  U n = U(f.count());
+  if (f.arity != 1 || f.locals < 1 || f.locals >= limit || !n || n > 192 ||
+      !f.captures.empty() || f.op(n - 1).op != Op::Return)
+    return false;
+  std::vector<U> depth(n, UINT32_MAX), labels(n);
+  struct Edge {
+    U site, pc;
+  };
+  std::vector<Edge> jumps, fail;
+  depth[0] = f.locals;
+  r.snapshots.resize(n);
+  a.stride = r.stride;
+  U begin = a.wrapper();
+  for (U slot = 1; slot < f.locals; slot++) a.put(slot, 0);
+  bool recursive = false;
+  for (U pc = 0; pc < n; ++pc) {
+    U top = depth[pc];
+    if (top == UINT32_MAX) continue;
+    if (!top || top >= limit) return false;
+    r.high = std::max(r.high, top);
+    labels[pc] = a.pos();
+    auto x = f.op(pc);
+    U arg = x.a, cost = 1;
+    auto merge = [&](U to) {
+      if (to <= pc || to >= n || (depth[to] != UINT32_MAX && depth[to] != top))
+        return false;
+      depth[to] = top;
+      return true;
+    };
+    auto load = [&](U slot, U reg = 2) { a.load(Operand::slot(slot), reg); };
+    auto field = [&](U name, bool write) {
+      if (r.layout != UINT32_MAX) return false;
+      U offset = heap.field_offset(first, u.module.strings.at(name));
+      if (!offset) return false;
+      auto key = std::pair{name, offset};
+      if (std::find(r.fields.begin(), r.fields.end(), key) == r.fields.end())
+        r.fields.push_back(key);
+      a.field(offset, write);
+      return true;
+    };
+    switch (x.op) {
+      case Op::Load:
+        if (arg >= f.locals) return false;
+        load(arg);
+        a.store(top++);
+        break;
+      case Op::Store:
+        if (arg >= f.locals || top <= f.locals) return false;
+        load(top - 1);
+        a.store(arg);
+        break;
+      case Op::Object:
+        if (x.flags != 1 || arg != r.layout || arg >= u.records.size() ||
+            x.b != u.records[arg].size() || !x.b || top < f.locals + x.b)
+          return false;
+        top -= x.b;
+        a.construct(top, x.b);
+        a.store(top++);
+        break;
+      case Op::Dup:
+        if (top <= f.locals) return false;
+        load(top - 1);
+        a.store(top++);
+        break;
+      case Op::Pop:
+        if (top <= f.locals) return false;
+        --top;
+        break;
+      case Op::Null:
+      case Op::True:
+      case Op::False:
+        a.put(top++,
+              x.op == Op::Null ? 0 : I(heap.boolean(x.op == Op::True).bits));
+        break;
+      case Op::Int:
+        if (x.flags != 1) return false;
+        a.put(top++, I(arg));
+        break;
+      case Op::Field:
+      case Op::SetField: {
+        bool write = x.op == Op::SetField;
+        if (top < f.locals + (write ? 2u : 1u)) return false;
+        if (write) load(--top, 3);
+        load(top - 1);
+        if (!field(arg, write)) return false;
+        a.store(top - 1);
+        break;
+      }
+      case Op::Eq:
+      case Op::Ne:
+      case Op::Gt:
+      case Op::Sub:
+      case Op::Add:
+        if (top < f.locals + 2) return false;
+        load(--top, 3);
+        load(top - 1);
+        if (x.op != Op::Eq && x.op != Op::Ne)
+          a.tagged_math(x.op);
+        else
+          a.test_nil(x.op == Op::Eq);
+        a.store(top - 1);
+        break;
+      case Op::Jump:
+        if (x.flags || !merge(arg)) return false;
+        a.charge(1);
+        jumps.push_back({a.branch(), arg});
+        continue;
+      case Op::JumpFalse:
+      case Op::JumpTrue:
+        if (top <= f.locals) return false;
+        load(--top);
+        if (!merge(arg)) return false;
+        a.charge(1);
+        jumps.push_back({a.condition(x.op == Op::JumpTrue), arg});
+        cost = 0;
+        break;
+      case Op::Call: {
+        if (top <= f.locals || x.b != 1 || x.flags == 2 ||
+            arg >= u.calls.size())
+          return false;
+        const auto& target = u.calls[arg];
+        if (target.global || target.unit != &u) return false;
+        if (target.index != id) {
+          U name, extra;
+          if (!projection(u.module.functions[target.index], name, extra))
+            return false;
+          load(top - 1);
+          if (!field(name, false)) return false;
+          if (extra > 3) a.not_nil();
+          a.store(top - 1);
+          cost += extra;
+          break;
+        }
+        recursive = true;
+        a.budget();
+        load(r.stride - 4);
+        a.load(Operand::literal(0), 3);
+        a.compare(Op::Ne, true);
+        a.charge(1);
+        cost = 0;
+        load(top - 1);
+        a.store(r.stride);
+        a.put(r.stride - 2, I(pc));
+        a.invoke(begin);
+        a.store(top - 1);
+        break;
+      }
+      case Op::Return:
+        if (top != f.locals + 1) return false;
+        load(f.locals);
+        a.charge(1);
+        a.return_value(false);
+        continue;
+      default:
+        return false;
+    }
+    if (!merge(pc + 1)) return false;
+    a.charge(cost);
+    r.snapshots[pc] = {0, depth[pc] - f.locals};
+    while (!a.exits.empty()) fail.push_back({a.take(), pc});
+  }
+  for (auto e : jumps) a.link(e.site, labels[e.pc]);
+  for (auto e : fail) {
+    a.link(e.site, a.pos());
+    a.put(r.stride - 2, ~I(e.pc));
+    a.return_value(true);
+  }
+  return recursive && (!r.fields.empty() || r.layout != UINT32_MAX);
+}
+
 bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
   auto& f = *r.fn;
-  U n = U(f.code.size()), top = f.locals;
+  U n = U(f.count()), top = f.locals;
   if (!n || n > 192 || !f.arity || f.arity > top || top >= limit ||
-      !f.captures.empty() || f.code.back().op != Op::Return)
+      !f.captures.empty() || f.op(f.count() - 1).op != Op::Return)
     return false;
   r.snapshots.resize(n);
   std::array<Operand, limit> values{};
@@ -644,8 +1065,10 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
   struct Edge {
     U loc, pc, uncharged = 0;
   };
-  std::vector<Edge> jumps, continuations, fail;
-  for (auto ins : f.code) {
+  std::vector<Edge> jumps, fail;
+  bool self_call = false;
+  for (U k = 0; k < n; k++) {
+    auto ins = f.op(k);
     if (ins.op == Op::Get || ins.op == Op::Set) r.array = true;
     if (ins.op == Op::Jump || ins.op == Op::JumpTrue ||
         ins.op == Op::JumpFalse) {
@@ -653,8 +1076,8 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
       joins[ins.a] = 1;
     }
   }
-  a.entry();
-  U begin = a.pos();
+  a.stride = r.stride;
+  U begin = a.wrapper();
   if (top > f.arity) {
     a.load(Operand::literal(empty));
     for (U j = f.arity; j < top; j++) a.store(j);
@@ -673,7 +1096,7 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
     }
     if (!reachable) continue;
     labels[pc] = a.pos();
-    auto ins = f.code[pc];
+    auto ins = f.op(pc);
     U arg = ins.a, depth = top - f.locals;
     auto op = ins.op;
     auto before = values;
@@ -687,11 +1110,12 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
     auto result = [&](U slot) {
       U dest = slot;
       if (slot == f.locals && pc + 2 < n && !joins[pc + 1] && !joins[pc + 2] &&
-          f.code[pc + 1].op == Op::Store && f.code[pc + 2].op == Op::Pop)
-        dest = f.code[pc + 1].a;
+          f.op(pc + 1).op == Op::Store && f.op(pc + 2).op == Op::Pop)
+        dest = f.op(pc + 1).a;
       if (dest < limit) a.store(dest);
       values[slot] = Operand::slot(dest);
     };
+    r.high = std::max(r.high, top);
     if (top >= limit) return false;
     auto ints = [&](U k) {
       if (depth < k) return false;
@@ -737,7 +1161,7 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
         if (write) a.load(values[top + 2], 3);
         a.access(write);
         if (write) {
-          if (pc + 1 >= n || f.code[pc + 1].op != Op::Pop) {
+          if (pc + 1 >= n || f.op(pc + 1).op != Op::Pop) {
             a.load(values[top + 2]);
             result(top);
           }
@@ -773,7 +1197,7 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
       case Op::Ge: {
         if (depth != 2 || !ints(2) || pc + 1 >= n || joins[pc + 1])
           return false;
-        auto test = f.code[++pc];
+        auto test = f.op(++pc);
         if ((test.op != Op::JumpTrue && test.op != Op::JumpFalse) ||
             test.a <= pc)
           return false;
@@ -807,21 +1231,20 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
         pending = 0;
         snapshot(pc);
         a.budget();
-        a.load(Operand::slot(limit));
+        a.load(Operand::slot(r.stride - 4));
         a.load(Operand::literal(0), 3);
         a.compare(Op::Ne, true);
         a.charge(1);
         top -= ins.b;
         for (U j = 0; j < ins.b; j++) {
           a.load(values[top + j]);
-          a.store(width + j);
+          a.store(r.stride + j);
         }
-        a.put(resume, I(pc));
-        a.descend();
-        a.link(a.branch(), begin);
-        continuations.push_back({a.pos(), pc});
+        a.put(r.stride - 2, I(pc));
+        a.invoke(begin);
+        self_call = true;
         is_array[top] = false;
-        a.load(Operand::slot(width));
+
         result(top++);
         while (!a.exits.empty()) fail.push_back({a.take(), pc});
         continue;
@@ -831,7 +1254,6 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
         a.charge(pending + 1);
         pending = 0;
         a.load(values[top - 1]);
-        a.store(0);
         returns.push_back(a.branch());
         reachable = false;
         continue;
@@ -845,28 +1267,18 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
     }
     ++pending;
   }
-  if (reachable || continuations.empty() || returns.empty()) return false;
+  if (reachable || !self_call || returns.empty()) return false;
   for (auto e : jumps) {
     if (labels[e.pc] == UINT32_MAX) return false;
     a.link(e.loc, labels[e.pc]);
   }
   for (U at : returns) a.link(at, a.pos());
-  U done = a.root();
-  a.ascend();
-  for (auto e : continuations) {
-    a.load(Operand::slot(resume));
-    a.load(Operand::literal(I(e.pc)), 3);
-    a.compare(Op::Eq, true);
-    a.link(a.take(), e.loc);
-  }
-  a.link(done, a.pos());
-  a.put(resume, 0);
-  a.finish_body();
+  a.return_value(false);
   for (auto e : fail) {
     a.link(e.loc, a.pos());
     a.charge(e.uncharged);
-    a.put(resume, ~I(e.pc));
-    a.finish_body();
+    a.put(r.stride - 2, ~I(e.pc));
+    a.return_value(true);
   }
   return true;
 }
@@ -882,6 +1294,8 @@ struct Site {
 }  // namespace
 
 struct RegionJit::State {
+  CodePages pool;
+  U allocated = 0, last_stride = 0;
   std::vector<Site> sites;
   std::vector<Recursive> functions;
   std::unique_ptr<I[]> scratch;
@@ -891,8 +1305,8 @@ RegionJit::~RegionJit() = default;
 
 bool RegionJit::recurse(const Unit& unit, U id, Heap& heap,
                         std::vector<Value>& stack, size_t& base, U& pc,
-                        std::vector<Continuation>& callers,
-                        unsigned threshold) {
+                        std::vector<Continuation>& callers, unsigned threshold,
+                        size_t until_gc, bool lookup_only) {
 #if defined(__x86_64__) || defined(__aarch64__)
   if (callers.size() + frames >= 65535 || base + frames * width >= 1024 * 1024)
     return true;
@@ -901,6 +1315,7 @@ bool RegionJit::recurse(const Unit& unit, U id, Heap& heap,
   auto& entries = state->functions;
   auto it = std::find_if(entries.begin(), entries.end(),
                          [&](auto& r) { return r.fn == &fn; });
+  if (lookup_only && (it == entries.end() || !it->region)) return false;
   if (it == entries.end()) {
     if (entries.size() >= max_regions) return false;
     entries.emplace_back(&fn);
@@ -910,14 +1325,40 @@ bool RegionJit::recurse(const Unit& unit, U id, Heap& heap,
   if (r.rejected) return false;
   if (!r.region) {
     if (++r.heat < threshold) return true;
-    Body a;
+    RecordBody a;
     auto region = std::make_unique<Region>();
-    if (!compile_body(r, unit, id, a) || !region->install(a.code)) {
+    if (fn.arity == 1 && fn.count() <= 192) {
+      for (U pc = 0; pc < fn.count(); pc++) {
+        auto ins = fn.op(pc);
+        if (ins.op == Op::Object && ins.flags == 1) r.layout = ins.a;
+      }
+    }
+    auto translate = [&]() {
+      if (r.layout != UINT32_MAX ||
+          (fn.arity == 1 && heap.record_view(stack[base]).words))
+        return compile_record(r, unit, id, a, heap, stack[base]);
+      return compile_body(r, unit, id, a);
+    };
+    bool valid = translate();
+    if (valid && r.high + 4 < width) {
+      r.stride = r.high + 4;
+      a.code.clear();
+      a.exits.clear();
+      r.snapshots.clear();
+      r.values.clear();
+      valid = translate();
+    }
+    if (!valid || !(region->memory = state->pool.install(a.code, *this))) {
       r.rejected = true;
-      r.snapshots = {};
-      r.values = {};
+      std::vector<Recursive::Snapshot>().swap(r.snapshots);
+      std::vector<Operand>().swap(r.values);
+      r.fields.clear();
       return false;
     }
+    if (dump_jit)
+      std::fprintf(
+          stderr, "jit frame %s stride=%u bytes, exits=%zu, values=%zu\n",
+          fn.name.c_str(), r.stride * 4, r.snapshots.size(), r.values.size());
     r.region = std::move(region);
     ++compiles;
     bytes += a.code.size();
@@ -927,40 +1368,73 @@ bool RegionJit::recurse(const Unit& unit, U id, Heap& heap,
   }
   auto first = stack[base];
   Heap::LoopView view;
-  if (r.array) {
+  bool constructor = r.layout != UINT32_MAX;
+  bool tagged = constructor || !r.fields.empty();
+  if (tagged && !constructor) {
+    auto arena = heap.record_view(first);
+    if (!arena.words) return true;
+    for (auto [name, offset] : r.fields)
+      if (heap.field_offset(first, unit.module.strings[name]) != offset)
+        return true;
+    view.data = arena.words;
+    view.count = arena.shape;
+  } else if (r.array) {
     view = heap.loop_view(first);
     if (view.layout != Heap::LoopView::Integers) return true;
   }
-  for (U i = r.array; i < fn.arity; i++)
+  for (U i = r.array || tagged; i < fn.arity; i++)
     if (!stack[base + i].small()) return true;
-  if (!state->scratch) {
-    state->scratch = std::make_unique<I[]>(width * frames);
-    state->scratch[(frames - 1) * width + limit] = 1;
+  U stride = r.stride;
+  if (state->allocated < stride) {
+    state->scratch = std::make_unique<I[]>(stride * frames);
+    state->allocated = stride;
+    scratch_bytes = stride * frames * sizeof(I);
+  }
+  if (state->last_stride != stride) {
+    for (U i = 1; i <= frames; i++)
+      state->scratch[i * stride - 4] = i == frames;
+    state->last_stride = stride;
   }
   auto data = state->scratch.get();
   for (U i = 0; i < fn.arity; i++)
-    data[i] = r.array && !i ? buffer : stack[base + i].small_int();
+    data[i] = tagged          ? I(first.bits)
+              : r.array && !i ? buffer
+                              : stack[base + i].small_int();
+  Heap::RecordSpace space{};
+  if (constructor) {
+    space = heap.reserve_records(&unit.records.at(r.layout), until_gc);
+    if (!space.words) return true;
+    view.data = &space;
+    view.count = space.shape;
+  }
   using Run = void (*)(I*, I*, void*, U);
   reinterpret_cast<Run>(r.region->memory)(data, data, view.data, view.count);
   ++runs;
-  instructions += data[work];
-  recursive_calls += data[calls];
-  if (!data[resume]) {
+  if (constructor) native_allocations += heap.commit_records(space);
+  instructions += data[stride - 3];
+  recursive_calls += data[stride - 1];
+  if (tagged) record_calls += data[stride - 1];
+  if (!data[stride - 2]) {
     // Let the normal VM return path pop the outer continuation.
-    stack.push_back(Value::immediate(data[0]));
-    pc = U(fn.code.size() - 1);
+    stack.push_back(tagged ? Value{U(data[0])} : Value::immediate(data[0]));
+    pc = U(fn.count() - 1);
     --instructions;
     return true;
   }
   // A guard or poll can fire deep in a call. Recreate each suspended frame
   // below its argument list, then resume exactly at the failing instruction.
+  ++recursive_exits;
   stack.resize(base);
-  for (U i = 0; i < frames; ++i, data += width) {
-    bool last = data[resume] < 0;
-    pc = U(last ? ~data[resume] : data[resume]);
+  for (U i = 0; i < frames; ++i, data += stride) {
+    bool last = data[stride - 2] < 0;
+    pc = U(last ? ~data[stride - 2] : data[stride - 2]);
     auto saved = r.snapshots[pc];
     U end = fn.locals + saved.depth - (last ? 0 : fn.arity);
     for (U j = 0; j < end; j++) {
+      if (tagged) {
+        stack.push_back(Value{U(data[j])});
+        continue;
+      }
       auto operand = j < fn.locals ? Operand::slot(j)
                                    : r.values[saved.start + j - fn.locals];
       I v = operand.immediate ? operand.data : data[operand.data];
@@ -968,7 +1442,17 @@ bool RegionJit::recurse(const Unit& unit, U id, Heap& heap,
                       : v == buffer ? first
                                     : Value::immediate(v));
     }
-    if (last) return true;
+    if (last) {
+      if (fn.op(pc).op == Op::Call &&
+          data == state->scratch.get() + (frames - 1) * stride)
+        ++depth_exits;
+      else if (fn.op(pc).op == Op::Call &&
+               state->scratch[stride - 1] >= I(max_trips))
+        ++budget_exits;
+      else
+        ++guard_exits;
+      return true;
+    }
     callers.push_back({pc + 1, U(base), fn.arity});
     base = stack.size();
   }
@@ -978,20 +1462,20 @@ bool RegionJit::recurse(const Unit& unit, U id, Heap& heap,
 
 void RegionJit::prepare(const Module& module) {
   for (const auto& fn : module.functions) {
-    for (U back = 0; back < fn.code.size(); ++back) {
+    for (U back = 0; back < fn.count(); ++back) {
       if (compiles >= max_regions) return;
-      const auto& ins = fn.code[back];
+      const auto& ins = fn.op(back);
       if (ins.op != Op::Jump || ins.a >= back) continue;
+      if (!state) state = std::make_unique<State>();
       auto region = std::make_unique<Region>();
       Assembler a;
       Trace trace;
       if (!region->translate(a, fn, ins.a, back, dump_ir ? &trace : nullptr) ||
-          !region->install(a.code))
+          !(region->memory = state->pool.install(a.code, *this)))
         continue;
       if (dump_jit || dump_ir)
         region->dump(fn, ins.a, back, a.code.size(),
                      dump_ir ? &trace : nullptr);
-      if (!state) state = std::make_unique<State>();
       state->sites.push_back({&fn, ins.a, back, 0, false, std::move(region)});
       bytes += a.code.size();
       ++compiles;
@@ -1003,8 +1487,8 @@ bool RegionJit::enter(const Function& fn, U head, U back,
                       std::span<Value> locals, std::span<Value> globals,
                       unsigned threshold, const RegionJit* prepared,
                       uint32_t* rejected, LoopContext* loop) {
-  if (head >= back || back >= fn.code.size() || fn.code[back].op != Op::Jump ||
-      fn.code[back].a != head)
+  if (head >= back || back >= fn.count() || fn.op(back).op != Op::Jump ||
+      fn.op(back).a != head)
     return false;
   I frame[frame_words];
   auto run = [&](const Region& r) {
@@ -1079,7 +1563,7 @@ bool RegionJit::enter(const Function& fn, U head, U back,
         return false;
       }
     }
-    if (!region->install(a.code)) {
+    if (!(region->memory = state->pool.install(a.code, *this))) {
       site->rejected = true;
       return false;
     }

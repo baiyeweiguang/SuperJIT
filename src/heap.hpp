@@ -117,6 +117,19 @@ class Heap {
     uint32_t extent, header;
   };
   RealArena real_arena() const;
+  // Non-owning, valid only until the next heap operation that can allocate.
+  struct RecordView {
+    uint32_t* words;
+    uint32_t shape;
+  };
+  RecordView record_view(Value obj) const;
+  struct RecordSpace {
+    uint32_t* words;
+    uint32_t cursor, bound, start, shape;
+  };
+  RecordSpace reserve_records(const void* descriptor, size_t until_gc);
+  size_t commit_records(const RecordSpace& space);
+  uint32_t field_offset(Value obj, const std::string& key) const;
   bool indexed(Value array, Value key, Value& value, bool store);
   // The symbol must belong to an immutable module outliving this heap.
   bool record_slot(Value object, const std::string& name, Value& value,
@@ -132,7 +145,9 @@ class Heap {
   Value typed_array(std::string_view name, std::size_t count, Value fill = {});
   std::string_view array_type(Value v) const;
   Value object();
-  Value record(std::span<const Value> key_values);
+  Value fixed_record(const void* descriptor, std::span<const Value> values);
+  Value record(std::span<const Value> key_values,
+               const void* descriptor = nullptr);
   Value filled_array(std::size_t size, Value fill);
   std::size_t size(
       Value v) const;  // bytes for strings, element or pair count otherwise

@@ -64,38 +64,38 @@ bool expand(const Function& fn, U head, U back, Instance& instance,
             Function& out) {
   const Unit& unit = *instance.unit;
   for (U pc = head; pc < back; pc++) {
-    auto call = fn.code[pc];
+    auto call = fn.op(pc);
     if (call.op != Op::Call || call.flags == 2 || call.a >= unit.calls.size() ||
-        call.b > pc - head || fn.code[pc + 1].op != Op::Pop)
+        call.b > pc - head || fn.op(pc + 1).op != Op::Pop)
       continue;
     auto& target = unit.calls[call.a];
     if (target.global || target.unit != &unit) continue;
     auto& f = unit.module.functions.at(target.index);
     if (&f == &fn || f.arity != call.b || f.variadic || !f.captures.empty() ||
-        f.flavor != Flavor::Plain || f.code.size() < 3 ||
-        f.code.size() + back - head >= kMaxOps ||
-        f.code.back().op != Op::Return ||
-        f.code[f.code.size() - 2].op != Op::Null ||
+        f.flavor != Flavor::Plain || f.count() < 3 ||
+        f.count() + back - head >= kMaxOps ||
+        f.op(f.count() - 1).op != Op::Return ||
+        f.op(f.count() - 2).op != Op::Null ||
         f.locals + uint64_t(fn.locals) > UINT16_MAX)
       continue;
     U first = pc - call.b;
     for (U j = first; j < pc; j++) {
-      auto op = fn.code[j].op;
+      auto op = fn.op(j).op;
       if (op != Op::Load && op != Op::Global && op != Op::Int &&
           op != Op::Float)
         return false;
     }
-    U size = U(f.code.size()) - 2;
+    U size = U(f.count()) - 2;
     out.locals = fn.locals + f.locals;
     for (U j = head; j <= back; j++) {
       if (j == first) {
         U offset = U(out.code.size());
         for (U k = 0; k < size; k++) {
-          auto x = f.code[k];
+          auto x = f.op(k);
           if (x.op == Op::Load || x.op == Op::Store) {
             if (x.a < f.arity) {
               if (x.op == Op::Store) return false;
-              x = fn.code[first + x.a];
+              x = fn.op(first + x.a);
             } else
               x.a += fn.locals;
           } else if (x.op == Op::Jump || x.op == Op::JumpFalse ||
@@ -110,7 +110,7 @@ bool expand(const Function& fn, U head, U back, Instance& instance,
         j = pc + 1;
         continue;
       }
-      auto x = fn.code[j];
+      auto x = fn.op(j);
       if (x.op == Op::Jump || x.op == Op::JumpFalse || x.op == Op::JumpTrue) {
         if (x.a < head || x.a > back + 1 || (x.a > first && x.a <= pc + 1))
           return false;
@@ -189,7 +189,7 @@ struct Compiler {
     if (ins.a >= (global ? globals.size() : fn.locals)) return nullptr;
     bool scratch = !global && ins.a >= locals.size();
     auto v = scratch ? Value{} : global ? globals[ins.a] : locals[ins.a];
-    auto end = fn.code[plan.back];
+    auto end = fn.op(plan.back);
     bool internal =
         scratch || (!global && ins.a >= end.b && ins.a - end.b < end.flags);
     Ref ref = {Type::Int, plan.slots};
@@ -244,12 +244,12 @@ struct Compiler {
     if (callee.unit != &unit) return false;
     const auto& f = unit.module.functions.at(callee.index);
     if (f.arity != op.b || f.variadic || f.flavor != Flavor::Plain ||
-        !f.captures.empty() || f.code.size() > 64)
+        !f.captures.empty() || f.count() > 64)
       return false;
     size_t base = stack.size() - op.b;
     size_t limit = stack.size();
-    for (size_t ip = 0; ip < f.code.size(); ++ip) {
-      auto ins = f.code[ip];
+    for (size_t ip = 0; ip < f.count(); ++ip) {
+      auto ins = f.op(ip);
       if (++operations > kMaxOps * 2 || stack.size() >= kConstants - kVars)
         return false;
       if (ins.op == Op::Return) {
@@ -265,7 +265,7 @@ struct Compiler {
       if (ins.op == Op::Store) {
         // A straight-line local definition can reuse its expression slot.
         if (ins.a != limit - base || stack.size() != limit + 1 ||
-            ip + 1 >= f.code.size() || f.code[++ip].op != Op::Pop)
+            ip + 1 >= f.count() || f.op(++ip).op != Op::Pop)
           return false;
         ++limit;
       } else if (ins.op == Op::Load) {
@@ -507,7 +507,7 @@ struct Compiler {
         if (pc > plan.back || stack.size() >= kConstants - kVars ||
             ++operations > kMaxOps * 2)
           return false;
-        Ins ins = fn.code[pc++];
+        Ins ins = fn.op(pc++);
         if (ins.op == Op::Jump) {
           if (!stack.empty() || ins.a < plan.head || ins.a > plan.back + 1)
             return false;
@@ -539,7 +539,7 @@ struct Compiler {
         if (ins.op >= Op::Eq && ins.op <= Op::Ge) {
           if (pc > plan.back) return false;
           cpu.charge(pc + 1 - start);
-          if (!branch(ins.op, fn.code[pc], pc) || fn.code[pc].a > plan.back + 1)
+          if (!branch(ins.op, fn.op(pc), pc) || fn.op(pc).a > plan.back + 1)
             return false;
           p.next = ++pc;
           break;
@@ -552,8 +552,7 @@ struct Compiler {
         }
         // Postfix operators save their operand to a compiler temporary.
         // It is local to the iteration and the expression still owns it.
-        if (ins.op == Op::Store && pc <= plan.back &&
-            fn.code[pc].op != Op::Pop) {
+        if (ins.op == Op::Store && pc <= plan.back && fn.op(pc).op != Op::Pop) {
           if (stack.size() != 1) return false;
           auto* v = variable(ins, true);
           if (!v || !v->internal || v->ref.type != stack.back().type ||
@@ -567,7 +566,7 @@ struct Compiler {
         }
         if (ins.op == Op::Set || ins.op == Op::Store ||
             ins.op == Op::SetGlobal) {
-          if (pc > plan.back || fn.code[pc++].op != Op::Pop || !assign(ins))
+          if (pc > plan.back || fn.op(pc++).op != Op::Pop || !assign(ins))
             return false;
           cpu.charge(pc - start);
           p.next = pc;
@@ -627,7 +626,7 @@ std::unique_ptr<NativeLoop> NativeLoop::compile(const Function& fn, U head,
     // Prefer operands of nested loops over one-off setup and outer counters.
     std::vector<U> weights(plan->back - plan->head + 1, 1);
     for (U i = plan->head; i <= plan->back; i++) {
-      auto x = c.fn.code[i];
+      auto x = c.fn.op(i);
       if (x.op == Op::Jump && x.a < i && x.a >= plan->head)
         for (U j = x.a; j <= i; j++)
           weights[j - plan->head] =
@@ -638,7 +637,7 @@ std::unique_ptr<NativeLoop> NativeLoop::compile(const Function& fn, U head,
       if (v.ref.type == Type::Array) continue;
       U score = 0;
       for (U i = plan->head; i <= plan->back; i++) {
-        auto x = c.fn.code[i];
+        auto x = c.fn.op(i);
         if (x.a == v.index &&
             (v.global ? (x.op == Op::Global || x.op == Op::SetGlobal)
                       : (x.op == Op::Load || x.op == Op::Store)))

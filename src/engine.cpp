@@ -10,6 +10,132 @@
 #include "runtime.hpp"
 
 namespace sj {
+void Function::freeze() {
+  size = uint32_t(code.size());
+  if (!size || size >= (1u << 23)) return;
+  uint32_t extra = 0;
+  for (auto i : code)
+    if (i.a > 65535 || i.b >= 64 || i.flags >= 4) extra += 2;
+  if (extra < size && size + extra < (1u << 24)) {
+    packed.resize(size + extra);
+    uint32_t tail = size;
+    for (uint32_t pc = 0; pc < size; ++pc) {
+      auto i = code[pc];
+      if (i.a > 65535 || i.b >= 64 || i.flags >= 4) {
+        packed[pc] = 255 | (tail << 8);
+        packed[tail++] =
+            uint32_t(i.op) | (uint32_t(i.flags) << 8) | (uint32_t(i.b) << 16);
+        packed[tail++] = i.a;
+      } else
+        packed[pc] =
+            uint32_t(i.op) | (i.flags << 8) | (i.b << 10) | (i.a << 16);
+    }
+    std::vector<Ins>().swap(code);
+  }
+  // Absolute restart every 32 PCs bounds random error-location lookup.
+  uint32_t blocks = (size + 31) / 32;
+  positions.resize(blocks * 4);
+  auto put = [&](uint32_t x) {
+    while (x >= 128) {
+      positions.push_back(uint8_t(x | 128));
+      x >>= 7;
+    }
+    positions.push_back(uint8_t(x));
+  };
+  Loc prev;
+  for (uint32_t i = 0; i < size; i++) {
+    if (!(i % 32)) {
+      for (unsigned j = 0; j < 4; j++)
+        positions[i / 32 * 4 + j] = uint8_t(positions.size() >> (j * 8));
+      prev = Loc{};
+    }
+    auto delta = [](uint32_t d) { return (d << 1) ^ (0u - (d >> 31)); };
+    auto line = delta(locs[i].line - prev.line),
+         col = delta(locs[i].column - prev.column);
+    // Most instructions stay on this line or advance one line.
+    if (line < 4 && col < 63)
+      positions.push_back(uint8_t(line * 64 + col));
+    else {
+      positions.push_back(255);
+      put(line);
+      put(col);
+    }
+    prev = locs[i];
+  }
+  positions.shrink_to_fit();
+  std::vector<Loc>().swap(locs);
+}
+Loc Function::location(size_t pc) const {
+  if (positions.empty()) return locs.at(pc);
+  uint32_t off = 0;
+  for (unsigned j = 0; j < 4; j++)
+    off |= uint32_t(positions[pc / 32 * 4 + j]) << (j * 8);
+  auto get = [&]() {
+    uint32_t v = 0, b = 0;
+    for (;;) {
+      auto x = positions[off++];
+      v |= uint32_t(x & 127) << b;
+      if (x < 128) break;
+      b += 7;
+    }
+    return (v >> 1) ^ (0u - (v & 1));
+  };
+  Loc result;
+  for (unsigned j = 0; j <= pc % 32; ++j) {
+    auto pair = positions[off++];
+    if (pair == 255) {
+      result.line += get();
+      result.column += get();
+    } else {
+      auto unzig = [](uint32_t x) { return (x >> 1) ^ (0u - (x & 1)); };
+      result.line += unzig(pair >> 6);
+      result.column += unzig(pair & 63);
+    }
+  }
+  return result;
+}
+
+// Remove key pushes only for compiler-verified distinct static names.
+// Nested literals close in stack order. Relocate branch targets once.
+static void lower_records(Unit& u, Function& f) {
+  if (std::none_of(f.code.begin(), f.code.end(),
+                   [](Ins i) { return i.op == Op::Object && i.flags == 4; }))
+    return;
+  std::vector<uint32_t> keys, dest(f.count() + 1);
+  uint32_t n = 0;
+  for (size_t pc = 0; pc < f.count(); ++pc) {
+    dest[pc] = n;
+    auto i = f.code[pc];
+    if (i.op == Op::String && i.flags == 4) {
+      keys.push_back(i.a);
+      continue;
+    }
+    if (i.op == Op::Object && i.flags == 4) {
+      if (!i.a || i.a > 31 || i.a > keys.size())
+        throw std::runtime_error("bad record descriptor");
+      std::vector<uint32_t> fields(keys.end() - i.a, keys.end());
+      keys.resize(keys.size() - i.a);
+      i.flags = 1;
+      i.b = uint16_t(i.a);
+      i.a = uint32_t(u.records.size());
+      for (uint32_t j = 0; j < u.records.size(); ++j)
+        if (u.records[j] == fields) {
+          i.a = j;
+          break;
+        }
+      if (i.a == u.records.size()) u.records.push_back(std::move(fields));
+    }
+    f.code[n] = i;
+    f.locs[n++] = f.locs[pc];
+  }
+  dest.back() = n;
+  f.code.resize(n);
+  f.locs.resize(n);
+  for (auto& i : f.code)
+    if (i.op == Op::Jump || i.op == Op::JumpFalse || i.op == Op::JumpTrue ||
+        i.op == Op::Try)
+      i.a = dest.at(i.a);
+}
 
 using std::string;
 using std::to_string;
@@ -273,6 +399,8 @@ struct Engine::Impl {
         }
         bind(i.a, std::move(target));
       }
+      lower_records(u, fn);
+      fn.freeze();
     }
   }
 };
@@ -329,7 +457,9 @@ string Engine::stats() const {
          (impl->artifacts ? impl->artifacts->stats() : "") +
          (impl->image
               ? ",\"prepared_regions\":" + to_string(impl->image->compiles) +
-                    ",\"prepared_bytes\":" + to_string(impl->image->bytes)
+                    ",\"prepared_bytes\":" + to_string(impl->image->bytes) +
+                    ",\"prepared_mapped_bytes\":" +
+                    to_string(impl->image->mapped)
               : "") +
          "}";
 }
@@ -488,12 +618,12 @@ string Engine::request(Text req, Script* script) {
             "Extend",  "Rest",       "GetOpt",    "Function", "Invoke",
             "Capture", "SetCapture", "Construct", "Provided", "Native"};
         static_assert(std::size(names) == size_t(Op::Native) + 1);
-        for (size_t pc = 0; pc < f.code.size(); ++pc) {
-          auto i = f.code[pc];
+        for (size_t pc = 0; pc < f.count(); ++pc) {
+          auto i = f.op(pc);
           vm.write(to_string(pc) + " " + string(names[int(i.op)]) + " " +
                    to_string(i.a) + " " + to_string(i.b) +
                    " flags=" + to_string(i.flags) +
-                   " line=" + to_string(f.locs[pc].line) + "\n");
+                   " line=" + to_string(f.location(pc).line) + "\n");
         }
       }
     }
@@ -507,6 +637,7 @@ string Engine::request(Text req, Script* script) {
       local.prepared = &eager;
       vm.jit.compiles += eager.compiles;
       vm.jit.bytes += eager.bytes;
+      vm.jit.mapped += eager.mapped;
     }
     phase = "runtime";
     vm.tick();
