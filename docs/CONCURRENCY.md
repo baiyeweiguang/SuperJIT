@@ -24,7 +24,9 @@ let c = counter(7)
 print(resume(c), send(c, 4), coroutine_done(c))
 ```
 
-This prints `7 11 true`. Awaiting a coroutine directly advances it to the final result. The suspended stack, arguments, exceptions and results remain visible to collection. Completed fibers leave at most two reusable stack mappings.
+This prints `7 11 true`. Awaiting a coroutine directly advances it to the final result. The suspended stack, arguments, exceptions and results remain visible to collection. Completed fibers leave at most two reusable stack mappings. The first two stacks are reserved individually. As concurrency grows, the scheduler reserves groups of up to 16 stacks. Adjacent stacks share an inaccessible guard page. Each stack becomes writable on first use. Larger groups are unmapped when their last fiber finishes. If a reservation fails, the scheduler retries with smaller groups down to a single stack.
+
+Standard Linux and macOS x86-64 and ARM64 builds switch stacks on the same thread, saving the nonvolatile registers and floating-point control state. Fibers share the thread signal mask. Foreign functions that change it must restore it before returning. ASan, arm64e and CET-enabled builds use the system `ucontext` implementation. Hosts that need a separate signal mask per fiber can build with `-DSJ_USE_UCONTEXT`.
 
 ## Waiting and cancellation
 

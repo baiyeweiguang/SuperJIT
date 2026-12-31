@@ -371,9 +371,7 @@ struct Compiler {
         if (!real && (op == Op::Div ||
                       (lhs.type == Type::Byte && rhs.type == Type::Byte)))
           return false;
-        cpu.load(lhs.slot, 0);
-        cpu.load(rhs.slot, 1);
-        cpu.math(op);
+        cpu.binary(op, lhs.slot, rhs.slot);
         if (!real) guard(cpu.small());
         temp(real ? Type::Real : Type::Int);
         return true;
@@ -451,9 +449,7 @@ struct Compiler {
     static constexpr Machine::Test no[] = {Machine::Different,  Machine::Equal,
                                            Machine::AboveEqual, Machine::Above,
                                            Machine::BelowEqual, Machine::Below};
-    cpu.load(lhs.slot, 0);
-    cpu.load(rhs.slot, 1);
-    cpu.compare();
+    cpu.binary(Op::Eq, lhs.slot, rhs.slot);
     if (lhs.type == Type::Real || rhs.type == Type::Real)
       guard(cpu.jump(Machine::Unordered));
     point(start).branch = next.a;

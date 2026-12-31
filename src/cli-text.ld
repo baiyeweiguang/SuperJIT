@@ -24,9 +24,12 @@ SECTIONS {
   *builtins.o(.text .text._Z*)
   *numeric.o(.text .text._Z*)
   *functions.o(.text .text._Z*)
+  /* Keep both native backends adjacent, separate from startup and IPC. */
   *jit.o(.text .text._Z*)
+  *native_loop.o(.text .text._Z*)
   *tasks.o(.text.*validate_task* .text.*task_specs* .text.*task_tick* .text.*task_roots*)
   *extras.o(.text.*validate_extra* .text.*extra_specs*)
+  *os.o(.text .text._Z*)
   *numbers.o(.text .text._Z*)
   *net.o(.text .text._Z*)
   *tasks.o(.text.*task_builtin* .text.*socket_closed* .text.*cooperative_poll* .text.*Network*)

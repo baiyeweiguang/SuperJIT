@@ -3,8 +3,10 @@
    placement hints never remove a feature or change segment permissions. */
 SECTIONS {
  .sj_optional : {
-   /* Numeric loop compilation is cold for startup and interpreter-only runs. */
-   *native_loop.o(.text .text._Z*)
+   /* Keep diagnostic paths out of the startup cluster. */
+   *engine.o(.text.*encode_issue* .text.*Engine5stats* .text.*Engine12append_stats*)
+   *vm.o(.text.*Runtime12append_stats* .text.*append_counter*)
+   *builtins.o(.text.*describe_tools*)
    *functions.o(.text.*construct* .text.*member_call* .text.*function_value* .text.*call_value* .text.*apply*)
    *compiler.o(.text.*Parser8external* .text.*Parser17class_declaration*
                .text.*Parser5ctype* .text.*Parser6unpack*

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
+#include <optional>
 #include <set>
 
 #include "imports.hpp"
@@ -34,6 +35,7 @@ void Function::freeze() {
   }
   // Absolute restart every 32 PCs bounds random error-location lookup.
   uint32_t blocks = (size + 31) / 32;
+  positions.reserve(blocks * 4 + size);
   positions.resize(blocks * 4);
   auto put = [&](uint32_t x) {
     while (x >= 128) {
@@ -314,6 +316,9 @@ struct Engine::Impl {
     // Only the in-memory unit has linked operands. Serialized modules
     // keep portable string IDs and are relinked against the current host.
     std::map<uint64_t, uint32_t> slots;
+    // Dense string IDs avoid a tree node per literal. Create the table only
+    // for modules using strings. Other literal types keep their width tags.
+    std::vector<uint32_t> strings;
     auto bind = [&](uint32_t& operand, Binding target) {
       auto [it, added] = slots.try_emplace(operand, u.calls.size());
       if (added) u.calls.push_back(std::move(target));
@@ -339,6 +344,16 @@ struct Engine::Impl {
         }
         if (i.op == Op::String || i.op == Op::Float ||
             (i.op == Op::Int && !i.flags)) {
+          if (i.op == Op::String && !i.b) {
+            if (strings.empty()) strings.resize(mod.strings.size());
+            auto& slot = strings.at(i.a);
+            if (!slot) {
+              u.constants.push_back(i);
+              slot = uint32_t(u.constants.size());
+            }
+            i.a = slot - 1;
+            continue;
+          }
           // The high bits distinguish literal types and widths from one
           // another and from plain, 32-bit call symbol IDs.
           auto key = uint64_t(i.op) << 48 | (uint64_t(i.b) << 32) | i.a;
@@ -449,19 +464,23 @@ void Engine::tool(string name, unsigned arity, Callback fn) {
       !impl->config.tools.emplace(name, Tool{arity, std::move(fn)}).second)
     throw Error("E_TOOL", "register unique tools before preloading");
 }
+void Engine::append_stats(string& out) const {
+  append_counter(out, "{\"modules\":", impl->cache.size());
+  append_counter(out, ",\"module_hits\":", impl->hits);
+  append_counter(out, ",\"module_code_bytes\":", impl->bytecode);
+  append_counter(out, ",\"entry_compiles\":", impl->entries);
+  if (impl->artifacts) out += impl->artifacts->stats();
+  if (impl->image) {
+    append_counter(out, ",\"prepared_regions\":", impl->image->compiles);
+    append_counter(out, ",\"prepared_bytes\":", impl->image->bytes);
+    append_counter(out, ",\"prepared_mapped_bytes\":", impl->image->mapped);
+  }
+  out.push_back('}');
+}
 string Engine::stats() const {
-  return "{\"modules\":" + to_string(impl->cache.size()) +
-         ",\"module_hits\":" + to_string(impl->hits) +
-         ",\"module_code_bytes\":" + to_string(impl->bytecode) +
-         ",\"entry_compiles\":" + to_string(impl->entries) +
-         (impl->artifacts ? impl->artifacts->stats() : "") +
-         (impl->image
-              ? ",\"prepared_regions\":" + to_string(impl->image->compiles) +
-                    ",\"prepared_bytes\":" + to_string(impl->image->bytes) +
-                    ",\"prepared_mapped_bytes\":" +
-                    to_string(impl->image->mapped)
-              : "") +
-         "}";
+  string out;
+  append_stats(out);
+  return out;
 }
 string encode_issue(const Issue& e, Text phase) {
   string out = "{\"phase\":" + quote(phase) + ",\"code\":" + quote(e.code) +
@@ -473,7 +492,7 @@ string encode_issue(const Issue& e, Text phase) {
     out += (i ? "," : "") + quote(e.trace[i]);
   return out + "]}";
 }
-string Engine::request(Text req, Script* script) {
+string Engine::request(Text req, Script* script, const Decoded* decoded) {
   // Keep one instance per import within a request. Explicitly preloaded
   // modules retain identity across calls, even with reuse disabled.
   if (!impl->reuse) {
@@ -484,59 +503,89 @@ string Engine::request(Text req, Script* script) {
     });
   }
   string phase = "decode";
-  Heap envelope(std::min<size_t>(128 * 1024 * 1024, 4096 + req.size() * 12));
+  std::optional<Heap> owned;
+  const Heap* envelope = decoded ? &decoded->heap : nullptr;
+  bool include_stats = true;
   std::unique_ptr<Heap> storage;
   std::unique_ptr<Runtime> rt;
   auto done = [&](bool ok, const string& body) {
-    if (script && rt) {
-      if (ok) {
-        script->output = std::move(rt->output);
-        if (!script->stats) return string();
-        return string("{\"cache\":") + stats() + ",\"vm\":" + rt->stats() + "}";
-      }
-      script->output = rt->output;
+    string reply;
+    if (script && rt && ok) {
+      script->output = std::move(rt->output);
+      if (!script->stats) return reply;
+      reply.reserve(640);
+    } else {
+      if (script && rt) script->output = rt->output;
+      reply.reserve(body.size() +
+                    (rt ? rt->output.size() + rt->effects.size() : 0) +
+                    (include_stats ? 704 : 80));
+      reply.append(ok ? "{\"ok\":true,\"result\":" : "{\"ok\":false,\"error\":")
+          .append(body)
+          .append(",\"stdout\":")
+          .append(quote(rt ? Text(rt->output) : Text{}))
+          .append(",\"effects\":[");
+      if (rt) reply += rt->effects;
+      reply.push_back(']');
+      if (include_stats) reply.append(",\"stats\":");
     }
-    return string(ok ? "{\"ok\":true,\"result\":"
-                     : "{\"ok\":false,\"error\":") +
-           body + ",\"stdout\":" + quote(rt ? Text(rt->output) : Text{}) +
-           ",\"effects\":[" + (rt ? rt->effects : "") +
-           "],\"stats\":{\"cache\":" + stats() +
-           ",\"vm\":" + (rt ? rt->stats() : "{}") + "}}";
+    if (include_stats) {
+      reply.append("{\"cache\":");
+      append_stats(reply);
+      reply.append(",\"vm\":");
+      if (rt)
+        rt->append_stats(reply);
+      else
+        reply.append("{}");
+      reply.push_back('}');
+    }
+    if (!script || !rt || !ok) reply.push_back('}');
+    return reply;
   };
   try {
     if (req.size() > 8 * 1024 * 1024)
       throw Error("E_REQUEST", "request too large");
-    auto obj =
-        script && req.empty() ? envelope.object() : json_parse(envelope, req);
-    if (envelope.kind(obj) != Kind::Object)
-      throw Error("E_REQUEST", "request object required");
-    // The request owns immutable keys for the whole validation pass.
-    // Avoid materializing a second copy of every field name.
-    {
+    // A plain CLI invocation has neither an envelope nor field lookups.
+    // Keep the same option defaults and VM lifetime as structured requests.
+    Value obj{};
+    if (decoded) {
+      obj = decoded->object;
+    } else if (!script || !req.empty()) {
+      owned.emplace(
+          std::min<size_t>(128 * 1024 * 1024, 4096 + req.size() * 12));
+      envelope = &*owned;
+      obj = json_parse(*owned, req);
+      if (envelope->kind(obj) != Kind::Object)
+        throw Error("E_REQUEST", "request object required");
       std::set<Text> keys;
-      auto count = envelope.size(obj);
+      auto count = envelope->size(obj);
+      // Small envelopes need no tree nodes. Bound the quadratic scan.
       for (size_t i = 0; i < count; ++i) {
-        auto k = envelope.as_string(envelope.key_at(obj, i));
-        if (!keys.insert(k).second)
+        auto k = envelope->as_string(envelope->key_at(obj, i));
+        if (count <= 8) {
+          for (size_t j = 0; j < i; ++j)
+            if (k == envelope->as_string(envelope->key_at(obj, j)))
+              throw Error("E_REQUEST", "duplicate key " + string(k));
+        } else if (!keys.insert(k).second)
           throw Error("E_REQUEST", "duplicate key " + string(k));
       }
     }
-    auto has = [&](Text k) { return envelope.has(obj, k); };
-    auto val = [&](Text k) { return envelope.get(obj, k); };
+    auto has = [&](Text k) { return envelope && envelope->has(obj, k); };
+    auto val = [&](Text k) { return envelope->get(obj, k); };
     auto number = [&](Text k, uint64_t d, uint64_t max) {
-      auto n = has(k) ? envelope.as_uint(val(k)) : d;
+      auto n = has(k) ? envelope->as_uint(val(k)) : d;
       if (n > max) throw Error("E_REQUEST", "out of range " + string(k));
       return n;
     };
     auto text = [&](Text k, Text def = "") {
       if (!has(k)) return def;
-      if (envelope.kind(val(k)) != Kind::String)
+      if (envelope->kind(val(k)) != Kind::String)
         throw Error("E_REQUEST", "expected string for " + string(k));
-      return envelope.as_string(val(k));
+      return envelope->as_string(val(k));
     };
     auto flag = [&](Text k, bool d = false) {
-      return has(k) ? envelope.as_bool(val(k)) : d;
+      return has(k) ? envelope->as_bool(val(k)) : d;
     };
+    if (!script) include_stats = flag("stats", true);
     auto op = text("op", "run");
     if (op == "describe")
       return done(true, describe_tools(impl->config, impl->app));
@@ -556,7 +605,7 @@ string Engine::request(Text req, Script* script) {
     if (auto ms = number("timeout_ms", 0, 86400000))
       vm.opt.deadline = Clock::now() + std::chrono::milliseconds(ms);
     auto copy = [&](Text key) {
-      return json_parse(*storage, json_stringify(envelope, val(key)));
+      return json_parse(*storage, json_stringify(*envelope, val(key)));
     };
     if (has("input")) vm.input = copy("input");
     vm.args = has("args") ? copy("args") : storage->array();

@@ -10,7 +10,11 @@ extern char** environ;
 
 #include <fcntl.h>
 #include <poll.h>
+#include <spawn.h>
 #include <sys/socket.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -32,6 +36,11 @@ using std::string;
 struct Stream {
   int fd[2]{-1, -1};
   explicit Stream(bool duplex = false) {
+#ifdef __linux__
+    if ((duplex ? socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fd)
+                : pipe2(fd, O_CLOEXEC)) < 0)
+      failed("cannot create process pipes");
+#else
     if ((duplex ? socketpair(AF_UNIX, SOCK_STREAM, 0, fd) : pipe(fd)) < 0)
       failed("cannot create process pipes");
     for (int f : fd)
@@ -40,6 +49,7 @@ struct Stream {
         shut(1);
         failed("cannot set close on exec");
       }
+#endif
   }
   ~Stream() {
     shut(0);
@@ -77,6 +87,13 @@ bool notify(pid_t group) {
 struct Child {
   pid_t pid;
   bool registered = false;
+  int exit_fd = -2;
+  int watch_exit() {
+#ifdef SYS_pidfd_open
+    if (exit_fd == -2) exit_fd = int(syscall(SYS_pidfd_open, pid, 0));
+#endif
+    return exit_fd;
+  }
   // On errors, including an exception from the VM's budget check, finish
   // cleanup before permitting another request on this worker's channel.
   int finish() {
@@ -87,6 +104,7 @@ struct Child {
     }
     while (waitpid(-pid, nullptr, 0) > 0 || errno == EINTR) {
     }
+    if (exit_fd >= 0) close(exit_fd);
     if (registered) notify(-pid);
     pid = -1;
     return status;
@@ -126,7 +144,9 @@ Invocation parse_args(Runtime& vm, Args a, bool user_command) {
   if (pos < a.size() && heap.kind(a[pos]) == Kind::Array) {
     Value array = a[pos++];
     if (heap.size(array) > 4096) failed("too many arguments");
-    for (std::size_t i = 0; i < heap.size(array); ++i) arg(heap.at(array, i));
+    auto count = heap.size(array);
+    spec.args.reserve(count + 1);
+    for (std::size_t i = 0; i < count; ++i) arg(heap.at(array, i));
   }
   if (pos == 1 && user_command && vm.cfg.permits("shell")) {
     spec.args = {"/bin/sh", "-c", spec.args[0]};
@@ -151,6 +171,7 @@ Invocation parse_args(Runtime& vm, Args a, bool user_command) {
   if (pos != a.size() || timeout < 1 || timeout > 86400000)
     failed("expected argv array and timeout of 1 to 86400000 ms");
   spec.deadline = Clock::now() + std::chrono::milliseconds(timeout);
+  spec.argv.reserve(spec.args.size() + 1);
   for (auto& s : spec.args) spec.argv.push_back(s.data());
   spec.argv.push_back(nullptr);
   if (user_command && !vm.env_changes.empty()) {
@@ -217,6 +238,55 @@ Invocation parse_args(Runtime& vm, Args a, bool user_command) {
   (void)write(STDERR_FILENO, message, sizeof(message) - 1);
   _exit(127);
 }
+// Use spawn only when no dispatcher needs the pre-exec registration gate.
+// POSIX_SPAWN_SETPGROUP establishes the group before the program runs.
+#if defined(__GLIBC__)
+#if __GLIBC_PREREQ(2, 29)
+#define SJ_SPAWN_CHDIR 1
+#endif
+#elif defined(__APPLE__) && defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && \
+    __MAC_OS_X_VERSION_MIN_REQUIRED >= 101500
+#define SJ_SPAWN_CHDIR 1
+#endif
+#ifdef SJ_SPAWN_CHDIR
+pid_t spawn_direct(Invocation& spec, Stream& in, Stream& out, Stream& err) {
+  if (ipc::group_channel >= 0 || spec.paths.size() != 1 || in.fd[0] < 3 ||
+      out.fd[1] < 3 || err.fd[1] < 3)
+    return -1;
+  posix_spawn_file_actions_t actions;
+  if (posix_spawn_file_actions_init(&actions)) return -1;
+  posix_spawnattr_t attr;
+  if (posix_spawnattr_init(&attr)) {
+    posix_spawn_file_actions_destroy(&actions);
+    return -1;
+  }
+  sigset_t defaults;
+  sigemptyset(&defaults);
+  sigaddset(&defaults, SIGPIPE);
+#ifdef __APPLE__
+  auto env = *_NSGetEnviron();
+#else
+  auto env = environ;
+#endif
+  pid_t child = -1;
+  if (!posix_spawn_file_actions_addchdir_np(&actions, spec.directory.c_str()) &&
+      !posix_spawn_file_actions_adddup2(&actions, in.fd[0], 0) &&
+      !posix_spawn_file_actions_adddup2(&actions, out.fd[1], 1) &&
+      !posix_spawn_file_actions_adddup2(&actions, err.fd[1], 2) &&
+      !posix_spawnattr_setpgroup(&attr, 0) &&
+      !posix_spawnattr_setsigdefault(&attr, &defaults) &&
+      !posix_spawnattr_setflags(
+          &attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF)) {
+    if (posix_spawn(&child, spec.paths.front().c_str(), &actions, &attr,
+                    spec.argv.data(),
+                    spec.envp.empty() ? env : spec.envp.data()))
+      child = -1;
+  }
+  posix_spawnattr_destroy(&attr);
+  posix_spawn_file_actions_destroy(&actions);
+  return child;
+}
+#endif
 struct Running {
   Invocation spec;
   Stream in{true}, out, err;
@@ -233,6 +303,15 @@ struct Running {
       if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
         failed("cannot configure process pipe");
     vm.tick();
+#ifdef SJ_SPAWN_CHDIR
+    if (auto spawned = spawn_direct(spec, in, out, err); spawned > 0) {
+      child.pid = spawned;
+      in.shut(0);
+      out.shut(1);
+      err.shut(1);
+      return;
+    }
+#endif
     pid_t pid = fork();
     if (pid < 0) failed("fork failed");
     if (pid == 0) run_child(spec, spec.directory.c_str(), in, out, err);
@@ -290,12 +369,20 @@ struct Running {
       if (input.empty()) in.shut(1);
       pollfd fds[] = {{in.fd[1], POLLOUT, 0},
                       {out.fd[0], POLLIN, 0},
-                      {err.fd[0], POLLIN, 0}};
+                      {err.fd[0], POLLIN, 0},
+                      {-1, POLLIN, 0}};
       auto until = std::min({spec.deadline, vm.opt.deadline, now + 20ms});
-      if (out.fd[0] < 0 && err.fd[0] < 0) until = std::min(until, now + 1ms);
+      // Pipe EOF can precede process exit. Wait on the child only when
+      // both streams have closed, without making timeouts or cancellation
+      // depend on a blocking waitpid. Keep polling on older kernels.
+      if (out.fd[0] < 0 && err.fd[0] < 0) {
+        fds[3].fd = child.watch_exit();
+        if (fds[3].fd < 0) until = std::min(until, now + 1ms);
+      }
       int wait = static_cast<int>(
           std::chrono::ceil<std::chrono::milliseconds>(until - now).count());
-      if (vm.cooperative_poll(fds, 3, std::max(wait, 0)) < 0) {
+      if (vm.cooperative_poll(fds, fds[3].fd < 0 ? 3 : 4, std::max(wait, 0)) <
+          0) {
         if (errno == EINTR) continue;
         failed("process poll failed");
       }

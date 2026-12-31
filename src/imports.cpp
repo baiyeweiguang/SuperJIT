@@ -57,14 +57,28 @@ static bool within(Text root, Text path) {
 }
 string Config::resolve(Text file, const string& from, bool) const {
   if (file.empty()) throw Error("E_PATH", "empty path");
-  auto p = join(from, file);
+  // A single ordinary filename under a canonical task directory needs
+  // neither a component vector nor a second copy of the joined path.
+  string p;
+  if (file != "." && file != ".." && file.find('/') == Text::npos &&
+      file.find('\0') == Text::npos && from.starts_with('/') &&
+      from.find("/.") == string::npos && from.find("//") == string::npos &&
+      from.find('\0') == string::npos) {
+    p.reserve(from.size() + 1 + file.size());
+    p.append(from);
+    if (p.back() != '/') p.push_back('/');
+    p.append(file);
+  } else {
+    p = join(from, file);
+  }
   if (!within(root, p)) throw Error("E_PERMISSION", "path outside task root");
   return p;
 }
 // Every directory is opened relative to an already pinned descriptor. Do not
 // follow a symlink in a path controlled by a request, including the last
 // segment.
-int open_in_root(const string& root, Text path, int flags) {
+int open_in_root(const string& root, const string& resolved, int flags) {
+  Text path = resolved;
   if (!within(root, path) || root == path) return -1;
   path.remove_prefix(root == "/" ? 1 : root.size() + 1);
   int dir = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -75,10 +89,12 @@ int open_in_root(const string& root, Text path, int flags) {
       close(dir);
       return -1;
     }
-    int next = openat(dir, string(part).c_str(),
-                      O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK |
-                          (end == Text::npos ? flags : O_RDONLY | O_DIRECTORY),
-                      0600);
+    // The final suffix is already terminated by the resolved string.
+    int next =
+        openat(dir, end == Text::npos ? part.data() : string(part).c_str(),
+               O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK |
+                   (end == Text::npos ? flags : O_RDONLY | O_DIRECTORY),
+               0600);
     int err = errno;
     close(dir);
     if (next < 0) {

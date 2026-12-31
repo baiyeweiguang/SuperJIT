@@ -74,7 +74,8 @@ struct Fd {
     if (fd >= 0) close(fd);
   }
 };
-Value file_call(Runtime& r, Text op, Args a) {
+// Keep the file growth buffer off every other builtin and suspended fiber.
+[[gnu::noinline]] Value file_call(Runtime& r, Text op, Args a) {
   bool read_only = op == "read_file";
   r.authorize(read_only ? "read" : "write");
   Heap& h = r.h;

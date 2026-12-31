@@ -39,8 +39,14 @@ void Runtime::effect(Text operation, Text name, Text status) {
   if (event.empty()) {
     name = name.substr(0, 256);
     while (!name.empty() && !valid_utf8(name)) name.remove_suffix(1);
-    encoded = "{\"op\":" + quote(operation) + ",\"target\":" + quote(name) +
-              ",\"state\":" + quote(status) + "}";
+    encoded.reserve(operation.size() + name.size() + status.size() + 36);
+    encoded.append("{\"op\":")
+        .append(quote(operation))
+        .append(",\"target\":")
+        .append(quote(name))
+        .append(",\"state\":")
+        .append(quote(status))
+        .push_back('}');
     event = encoded;
   }
   if (status == "started" &&
@@ -78,34 +84,41 @@ void Runtime::collect(Value result) {
   next_gc = h.used() + std::min(std::max<size_t>(32768, h.used() / 3),
                                 (heap_limit - h.used()) / 2);
 }
-string Runtime::stats() const {
-  return "{\"steps\":" + to_string(steps + jit.instructions) +
-         ",\"heap_peak_bytes\":" + to_string(h.peak()) +
-         ",\"heap_used_bytes\":" + to_string(h.used()) +
-         ",\"allocations\":" + to_string(h.allocations()) +
-         ",\"gc_count\":" + to_string(gc_count) + ",\"stack_capacity_bytes\":" +
-         to_string(stack.capacity() * sizeof(Value)) +
-         ",\"jit_bytes\":" + to_string(jit.bytes) +
-         ",\"vm_code_bytes\":" + to_string(code_bytes) +
-         ",\"vm_position_bytes\":" + to_string(position_bytes) +
-         ",\"jit_mapped_bytes\":" + to_string(jit.mapped) +
-         ",\"jit_scratch_bytes\":" + to_string(jit.scratch_bytes) +
-         ",\"jit_recursive_exits\":" + to_string(jit.recursive_exits) +
-         ",\"jit_guard_exits\":" + to_string(jit.guard_exits) +
-         ",\"jit_depth_exits\":" + to_string(jit.depth_exits) +
-         ",\"jit_budget_exits\":" + to_string(jit.budget_exits) +
-         ",\"jit_record_calls\":" + to_string(jit.record_calls) +
-         ",\"jit_record_allocations\":" + to_string(jit.native_allocations) +
-         ",\"jit_runs\":" + to_string(jit.runs) +
-         ",\"jit_instructions\":" + to_string(jit.instructions) +
-         ",\"jit_iterations\":" + to_string(jit.steps) +
-         (jit.recursive_calls
-              ? ",\"jit_recursive_calls\":" + to_string(jit.recursive_calls)
-              : "") +
-         (jit.prepared_runs
-              ? ",\"jit_prepared_runs\":" + to_string(jit.prepared_runs)
-              : "") +
-         ",\"jit_compiles\":" + to_string(jit.compiles) + "}";
+// The complete stats object is on the default IPC path. Format into
+// the final reply without allocating one string for every counter.
+void append_counter(string& out, Text prefix, uint64_t value) {
+  char digits[20];
+  auto end = std::to_chars(digits, digits + sizeof digits, value).ptr;
+  out.append(prefix).append(digits, end);
+}
+void Runtime::append_stats(string& out) const {
+  append_counter(out, "{\"steps\":", steps + jit.instructions);
+  append_counter(out, ",\"heap_peak_bytes\":", h.peak());
+  append_counter(out, ",\"heap_used_bytes\":", h.used());
+  append_counter(out, ",\"allocations\":", h.allocations());
+  append_counter(out, ",\"gc_count\":", gc_count);
+  append_counter(
+      out, ",\"stack_capacity_bytes\":", stack.capacity() * sizeof(Value));
+  append_counter(out, ",\"jit_bytes\":", jit.bytes);
+  append_counter(out, ",\"vm_code_bytes\":", code_bytes);
+  append_counter(out, ",\"vm_position_bytes\":", position_bytes);
+  append_counter(out, ",\"jit_mapped_bytes\":", jit.mapped);
+  append_counter(out, ",\"jit_scratch_bytes\":", jit.scratch_bytes);
+  append_counter(out, ",\"jit_recursive_exits\":", jit.recursive_exits);
+  append_counter(out, ",\"jit_guard_exits\":", jit.guard_exits);
+  append_counter(out, ",\"jit_depth_exits\":", jit.depth_exits);
+  append_counter(out, ",\"jit_budget_exits\":", jit.budget_exits);
+  append_counter(out, ",\"jit_record_calls\":", jit.record_calls);
+  append_counter(out, ",\"jit_record_allocations\":", jit.native_allocations);
+  append_counter(out, ",\"jit_runs\":", jit.runs);
+  append_counter(out, ",\"jit_instructions\":", jit.instructions);
+  append_counter(out, ",\"jit_iterations\":", jit.steps);
+  if (jit.recursive_calls)
+    append_counter(out, ",\"jit_recursive_calls\":", jit.recursive_calls);
+  if (jit.prepared_runs)
+    append_counter(out, ",\"jit_prepared_runs\":", jit.prepared_runs);
+  append_counter(out, ",\"jit_compiles\":", jit.compiles);
+  out.push_back('}');
 }
 Value Runtime::init(const Unit* u) {
   if (instances.contains(u)) return {};
@@ -402,6 +415,42 @@ Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
               ++steps;
             }
           }
+          // Consume an immediate operand without materializing it on the
+          // stack. Leave overflow and non-integers to the normal operators.
+          if (!opt.fuel && v.small() && (steps & 255) <= 253 &&
+              pc + 1 < fn.count()) {
+            auto imm = fn.op(pc);
+            if (imm.op == Op::Int && imm.flags == 1) {
+              auto op2 = fn.op(pc + 1).op;
+              int x = v.small_int(), y = Value{imm.a}.small_int();
+              if (op2 == Op::Add || op2 == Op::Sub) {
+                int z = op2 == Op::Add ? x + y : x - y;
+                if (z >= -(1 << 30) && z < (1 << 30)) {
+                  v = Value::immediate(z);
+                  pc += 2;
+                  steps += 2;
+                }
+              } else if (op2 >= Op::Eq && op2 <= Op::Ge) {
+                bool yes = op2 == Op::Eq   ? x == y
+                           : op2 == Op::Ne ? x != y
+                           : op2 == Op::Lt ? x < y
+                           : op2 == Op::Le ? x <= y
+                           : op2 == Op::Gt ? x > y
+                                           : x >= y;
+                pc += 2;
+                steps += 2;
+                if ((steps & 255) != 255 && pc < fn.count()) {
+                  auto branch = fn.op(pc);
+                  if (branch.op == Op::JumpFalse || branch.op == Op::JumpTrue) {
+                    pc = yes == (branch.op == Op::JumpTrue) ? branch.a : pc + 1;
+                    ++steps;
+                    break;
+                  }
+                }
+                v = h.boolean(yes);
+              }
+            }
+          }
           // A nil comparison cannot call user code. Fuse the branch only
           // when its complete sequence fits in this polling window.
           if (!opt.fuel && (steps & 255) <= 251 && pc + 2 < fn.count() &&
@@ -423,8 +472,10 @@ Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
           push(v);
           break;
         }
+        case Op::SetGlobal:
         case Op::Store:
-          stack[base + a] = stack.back();
+          (op.op == Op::Store ? stack[base + a] : inst.globals[a]) =
+              stack.back();
           // A statement discards its assignment result. Fold the pop only
           // inside the current polling window, charging both instructions.
           if (!opt.fuel && (steps & 255) != 255 && pc < fn.count() &&
@@ -433,9 +484,6 @@ Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
             ++steps;
             pop();
           }
-          break;
-        case Op::SetGlobal:
-          inst.globals[a] = stack.back();
           break;
         case Op::Pop:
           pop();

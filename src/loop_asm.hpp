@@ -20,7 +20,7 @@ struct Frame {
 };
 
 // Leaf ABI. Only caller-saved registers are touched. v0/v1 or xmm0/xmm1
-// hold expression operands. Fourteen registers hold loop-carried scalars.
+// hold expression operands. Reserve three more for temporary expressions.
 // Integer-valued doubles are exact up to the checked signed 31-bit limit.
 class Machine {
  public:
@@ -40,7 +40,12 @@ class Machine {
   void word(U n) {
     for (unsigned i = 0; i < 4; i++) bytes.push_back(uint8_t(n >> (8 * i)));
   }
+#if defined(__aarch64__)
+  // AAPCS64 leaves d2-d7 and d16-d31 available in this leaf backend.
+  static constexpr U registers = 19;
+#else
   static constexpr U registers = 11;
+#endif
   static U array_offset(U i) {
     return offsetof(Frame, arrays) + i * sizeof(View);
   }
@@ -68,7 +73,7 @@ class Machine {
   void charge(U n) { word(0x110000c6 | (n << 10)); }
   void resume(U pc) {
     word(0x52800001 | ((pc & 65535) << 5));
-    word(0x72a00001 | ((pc >> 16) << 5));
+    if (pc >> 16) word(0x72a00001 | ((pc >> 16) << 5));
   }
   U jump(Test t) {
     // FCMP uses LO for < and LS for <= on ordered operands.
@@ -83,7 +88,22 @@ class Machine {
     ins |= (((target - loc) >> 2) & 0x7ffff) << 5;
     std::memcpy(bytes.data() + loc, &ins, 4);
   }
-  void compare() { word(0x1e612000); }
+  U source(U slot, U scratch) {
+    if (slot < registers) return reg(slot);
+    if (slot >= kVars && slot < kVars + 3) return reg(registers + slot - kVars);
+    load(slot, scratch);
+    return scratch;
+  }
+  void binary(Op op, U lhs, U rhs) {
+    U a = source(lhs, 0);
+    U b = lhs == rhs ? a : source(rhs, 1);
+    // FCMP and scalar FP arithmetic both encode Rn and Rm here.
+    // Keep the original operand order, including for NaNs and signed zero.
+    static constexpr U ops[] = {0x1e602800, 0x1e603800, 0x1e600800, 0x1e601800};
+    U opcode =
+        op == Op::Eq ? 0x1e602000 : ops[unsigned(op) - unsigned(Op::Add)];
+    word(opcode | (b << 16) | (a << 5));
+  }
   void low() { word(0x712000bf); }  // cmp w5, #2048
   void decrement() { word(0x710004a5); }
   void math(Op op) {
@@ -211,7 +231,14 @@ class Machine {
     U delta = target - (loc + 4);
     std::memcpy(bytes.data() + loc, &delta, 4);
   }
-  void compare() { emit({0x66, 0x0f, 0x2e, 0xc1}); }
+  void binary(Op op, U lhs, U rhs) {
+    load(lhs, 0);
+    load(rhs, 1);
+    if (op == Op::Eq)
+      emit({0x66, 0x0f, 0x2e, 0xc1});
+    else
+      math(op);
+  }
   void low() {
     emit({0x41, 0x81, 0xf8});
     word(kBudget / 2);

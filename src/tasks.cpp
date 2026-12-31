@@ -5,6 +5,11 @@
 #endif
 #endif
 #if defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#ifndef SJ_USE_UCONTEXT
+#define SJ_USE_UCONTEXT
+#endif
+#endif
 #if __has_feature(address_sanitizer)
 #define SJ_FIBER_ASAN
 #endif
@@ -161,42 +166,193 @@ struct Shared {
   }
 };
 
-struct Stack {
-  void* mapping = MAP_FAILED;
-  size_t page = 0;
-  // Reserve address space, touch only frames in use. Keep guard pages on
-  // both ends, and cap the number of simultaneous stacks separately.
+// Reserve stacks together as concurrency grows. Neighbours share a guard
+// page. Only stacks actually used are made writable, never the guards.
+struct StackGroup {
   static constexpr size_t bytes =
 #ifdef SJ_FIBER_ASAN
       4 * 1024 * 1024;
 #else
       1024 * 1024;
 #endif
-  Stack() {
-    page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-    mapping = mmap(nullptr, bytes + 2 * page, PROT_NONE,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mapping == MAP_FAILED) fail("cannot reserve coroutine stack");
-    if (mprotect(data(), bytes, PROT_READ | PROT_WRITE)) {
-      munmap(mapping, bytes + 2 * page);
-      mapping = MAP_FAILED;
-      fail("cannot commit coroutine stack");
-    }
+  const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  void* mapping = MAP_FAILED;
+  unsigned capacity = 0, used = 0, writable = 0;
+  size_t size() const { return page + capacity * (bytes + page); }
+  void* data(unsigned i) const {
+    return static_cast<char*>(mapping) + page + i * (bytes + page);
   }
-  void* data() { return static_cast<char*>(mapping) + page; }
+  void reserve(unsigned count) {
+    // A tight address-space limit may still allow the one requested stack.
+    for (capacity = count; capacity; capacity /= 2) {
+      mapping =
+          mmap(nullptr, size(), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (mapping != MAP_FAILED) return;
+    }
+    fail("cannot reserve coroutine stack");
+  }
+  void release() {
+    if (mapping != MAP_FAILED) munmap(mapping, size());
+    mapping = MAP_FAILED;
+    writable = capacity = 0;
+  }
+  ~StackGroup() { release(); }
+};
+
+struct Stack {
+  StackGroup* group = nullptr;
+  unsigned index = 0;
+  bool cache = false;
+
+  void acquire(std::vector<std::unique_ptr<StackGroup>>& groups,
+               unsigned active) {
+    size_t i = 0;
+    for (; i < groups.size(); ++i) {
+      auto& g = *groups[i];
+      if (!g.capacity || g.used != (1u << g.capacity) - 1) break;
+    }
+    if (i == groups.size()) groups.push_back(std::make_unique<StackGroup>());
+    auto& g = *groups[i];
+    if (!g.capacity) g.reserve(std::clamp(active, 1u, 16u));
+    index = std::countr_zero(~g.used);
+    unsigned bit = 1u << index;
+    if (!(g.writable & bit)) {
+      if (mprotect(g.data(index), StackGroup::bytes, PROT_READ | PROT_WRITE)) {
+        if (!g.used) g.release();
+        fail("cannot commit coroutine stack");
+      }
+      g.writable |= bit;
+    }
+    g.used |= bit;
+    group = &g;
+    cache = i < 2 && g.capacity == 1;
+  }
+  void* data() const { return group->data(index); }
   ~Stack() {
-    if (mapping != MAP_FAILED) munmap(mapping, bytes + 2 * page);
+    if (!group) return;
+    group->used &= ~(1u << index);
+    if (!group->used && !cache) group->release();
   }
 };
 
 enum class Phase { Ready, Yielded, Waiting, Worker, Finished };
 struct Job;
+// Cooperative tasks always return to the scheduler on the same OS thread.
+// A normal function call already spills caller-saved registers. Store the
+// remaining ABI state on the outgoing stack, not in a per-job ucontext.
+// Sanitizers, protected return stacks and other ABIs use libc below.
+#if !defined(SJ_FIBER_ASAN) && !defined(SJ_USE_UCONTEXT) &&            \
+    !defined(__CET__) && !defined(__arm64e__) &&                       \
+    !defined(__ARM_FEATURE_GCS) && !defined(__SANITIZE_THREAD__) &&    \
+    defined(__LP64__) && (defined(__linux__) || defined(__APPLE__)) && \
+    (defined(__x86_64__) || defined(__aarch64__))
+#define SJ_NATIVE_FIBER
+struct Switch {
+  void* sp = nullptr;
+  void (*start)() = nullptr;
+};
+
+extern "C" void sj_context_swap(void** save, void* next, void (*start)());
+#ifdef __APPLE__
+#define SJ_SWAP_LABEL ".text\n.p2align 2\n_sj_context_swap:\n"
+#else
+#define SJ_SWAP_LABEL ".text\n.p2align 2\nsj_context_swap:\n"
+#endif
+
+#if defined(__x86_64__)
+// SysV AMD64. Save the FP control words and all six nonvolatile GPRs.
+// The initial call inherits the thread's FP environment and has a normal
+// return address for the unwinder. The trampoline never returns here.
+asm(SJ_SWAP_LABEL R"(
+  pushq %rbp
+  pushq %rbx
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  subq $8, %rsp
+  stmxcsr (%rsp)
+  fnstcw 4(%rsp)
+  movq %rsp, (%rdi)
+  movq %rsi, %rsp
+  testq %rdx, %rdx
+  jnz 1f
+  ldmxcsr (%rsp)
+  fldcw 4(%rsp)
+  addq $8, %rsp
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbx
+  popq %rbp
+  ret
+1:
+  xorq %rbp, %rbp
+  call *%rdx
+  ud2
+)");
+#else
+// AAPCS64. x18 belongs to the platform. Save only the low halves of
+// v8..v15, as required at a call boundary. SP stays 16-byte aligned.
+asm(SJ_SWAP_LABEL R"(
+  bti c
+  stp x29, x30, [sp, #-176]!
+  stp x19, x20, [sp, #16]
+  stp x21, x22, [sp, #32]
+  stp x23, x24, [sp, #48]
+  stp x25, x26, [sp, #64]
+  stp x27, x28, [sp, #80]
+  stp d8, d9, [sp, #96]
+  stp d10, d11, [sp, #112]
+  stp d12, d13, [sp, #128]
+  stp d14, d15, [sp, #144]
+  mrs x3, fpcr
+  mrs x4, fpsr
+  stp x3, x4, [sp, #160]
+  mov x3, sp
+  str x3, [x0]
+  mov sp, x1
+  cbnz x2, 1f
+  ldp x3, x4, [sp, #160]
+  msr fpcr, x3
+  msr fpsr, x4
+  ldp d14, d15, [sp, #144]
+  ldp d12, d13, [sp, #128]
+  ldp d10, d11, [sp, #112]
+  ldp d8, d9, [sp, #96]
+  ldp x27, x28, [sp, #80]
+  ldp x25, x26, [sp, #64]
+  ldp x23, x24, [sp, #48]
+  ldp x21, x22, [sp, #32]
+  ldp x19, x20, [sp, #16]
+  ldp x29, x30, [sp], #176
+  ret
+1:
+  mov x29, xzr
+  blr x2
+  brk #0
+)");
+#endif
+#undef SJ_SWAP_LABEL
+
+static int switch_to(Switch& from, Switch& to) {
+  sj_context_swap(&from.sp, to.sp, std::exchange(to.start, nullptr));
+  return 0;
+}
+#else
+using Switch = ucontext_t;
+static int switch_to(Switch& from, Switch& to) {
+  return swapcontext(&from, &to);
+}
+#endif
+
 struct Context {
 #ifdef SJ_FIBER_ASAN
   void* fake_stack = nullptr;
 #endif
-  ucontext_t uc{};
-  std::unique_ptr<Stack> region;
+  Switch uc{};
+  Stack region;
   std::vector<Value> saved;
   unsigned depth = 0;
 };
@@ -255,10 +411,11 @@ struct TaskState {
   Runtime& vm;
   Heap& h;
   std::shared_ptr<Shared> shared;
+  // Destroy contexts before their stack mappings.
+  std::vector<std::unique_ptr<StackGroup>> groups;
   std::vector<std::unique_ptr<Job>> jobs;
-  std::array<std::unique_ptr<Stack>, 2> pool;
   std::vector<Value> pins;
-  ucontext_t root{};
+  Switch root{};
 #ifdef SJ_FIBER_ASAN
   void* fake_stack = nullptr;
   const void* native_base = nullptr;
@@ -354,26 +511,31 @@ struct TaskState {
     __sanitizer_start_switch_fiber(nullptr, state.native_base,
                                    state.native_size);
 #endif
+#ifdef SJ_NATIVE_FIBER
+    switch_to(j.ctx->uc, state.root);
+    __builtin_unreachable();
+#else
     // uc_link returns to the last scheduler dispatch.
+#endif
   }
   void initialize(Job& j) {
     size_t active = 0;
     for (auto& x : jobs) active += bool(x->ctx);
     if (active >= max_live) fail("too many active fibers");
     auto ctx = std::make_unique<Context>();
-    for (auto& s : pool)
-      if (s) {
-        ctx->region = std::move(s);
-        break;
-      }
-    if (!ctx->region) ctx->region = std::make_unique<Stack>();
+    ctx->region.acquire(groups, unsigned(active));
+#ifdef SJ_NATIVE_FIBER
+    ctx->uc.sp = static_cast<char*>(ctx->region.data()) + StackGroup::bytes;
+    ctx->uc.start = &trampoline;
+#else
     if (getcontext(&ctx->uc) != 0) fail("cannot initialize fiber");
     auto& uc = ctx->uc;
     uc.uc_link = &root;
     uc.uc_stack.ss_flags = 0;
-    uc.uc_stack.ss_sp = ctx->region->data();
-    uc.uc_stack.ss_size = Stack::bytes;
+    uc.uc_stack.ss_sp = ctx->region.data();
+    uc.uc_stack.ss_size = StackGroup::bytes;
     makecontext(&uc, &trampoline, 0);
+#endif
     j.ctx = std::move(ctx);
   }
   void dispatch(Job& j) {
@@ -389,10 +551,10 @@ struct TaskState {
     vm.stack.swap(ctx.saved);
     std::swap(vm.depth, ctx.depth);
 #ifdef SJ_FIBER_ASAN
-    __sanitizer_start_switch_fiber(&fake_stack, ctx.region->data(),
-                                   Stack::bytes);
+    __sanitizer_start_switch_fiber(&fake_stack, ctx.region.data(),
+                                   StackGroup::bytes);
 #endif
-    int rc = swapcontext(&root, &ctx.uc);
+    int rc = switch_to(root, ctx.uc);
 #ifdef SJ_FIBER_ASAN
     __sanitizer_finish_switch_fiber(fake_stack, nullptr, nullptr);
 #endif
@@ -402,11 +564,6 @@ struct TaskState {
     entry = nullptr;
     if (rc < 0) fail("fiber switch failed");
     if (j.phase == Phase::Finished) {
-      for (auto& s : pool)
-        if (!s) {
-          s = std::move(ctx.region);
-          break;
-        }
       j.ctx.reset();
       j.argv.clear();
       j.closure = {};
@@ -422,7 +579,7 @@ struct TaskState {
     __sanitizer_start_switch_fiber(&j.ctx->fake_stack, native_base,
                                    native_size);
 #endif
-    int rc = swapcontext(&j.ctx->uc, &root);
+    int rc = switch_to(j.ctx->uc, root);
 #ifdef SJ_FIBER_ASAN
     __sanitizer_finish_switch_fiber(j.ctx->fake_stack, nullptr, nullptr);
 #endif

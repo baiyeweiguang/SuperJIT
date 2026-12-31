@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -138,9 +139,16 @@ struct Assembler {
       default:
         return;  // validated by the translator
     }
-    word(0x93407843);  // sbfx x3, x2, #0, #31
-    word(0xeb03005f);  // cmp x2, x3
-    leave_if(1);
+    // Products need the full 64-bit check. Sums, differences and
+    // quotients of two signed 31-bit operands always fit a signed i32.
+    if (op == Op::Mul) {
+      word(0x93407843);  // sbfx x3, x2, #0, #31
+      word(0xeb03005f);  // cmp x2, x3
+      leave_if(1);
+    } else {
+      word(0x2b020043);  // adds w3,w2,w2
+      leave_if(6);       // overflow iff x2 is outside signed 31 bits
+    }
   }
   void finish() {
     word(0x71000421);  // subs w1, w1, #1
@@ -225,6 +233,8 @@ struct Assembler {
         if (op == Op::Mod) {
           byte(0x89);
           byte(0xd0);
+          byte(0x48);
+          byte(0x98);  // cdqe: forward negative remainders too
           return;
         }
         byte(0x48);
@@ -543,11 +553,14 @@ struct Recursive {
   std::vector<std::pair<U, U>> fields;
   unsigned heat = 0;
   bool rejected = false, array = false;
+  uint16_t required_length = 0;
   std::unique_ptr<Region> region;
   // The operand stack is virtual. Each side exit names the slots or
   // immediates needed to materialize its pending operands in the VM.
   struct Snapshot {
-    U start, depth;
+    // At most 192 instructions, each with fewer than 28 operands.
+    uint16_t start, depth;
+    U assigned = 0;
   };
   std::vector<Snapshot> snapshots;
   std::vector<Operand> values;
@@ -644,6 +657,31 @@ struct Body : Assembler {
 #endif
     return take();
   }
+  void call_guard() {
+#if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
+    // Admit a call iff w7 < 4096 and the last-frame marker is zero.
+    word(0xb9400002 | ((stride - 4) << 10));
+    word(0x714004ff);  // cmp w7,#4096
+    word(0x7a403840);  // ccmp w2,#0,#0,lo
+    leave_if(1);
+#else
+    budget();
+    load(Operand::slot(stride - 4));
+    load(Operand::literal(0), 3);
+    compare(Op::Ne, true);
+#endif
+  }
+  void check_loaded_int() {
+#if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
+    // LDRSW already sign-extended the value. Doubling in w3 sets V
+    // exactly when the signed i32 cannot fit a signed 31-bit immediate.
+    word(0x2b020043);
+    leave_if(6);
+#else
+    load(Operand::literal(0), 3);
+    arithmetic(Op::Add);
+#endif
+  }
   void put(U dst, I value) {
     load(Operand::literal(value));
     store(dst);
@@ -664,15 +702,11 @@ struct Body : Assembler {
     word(0x91000000 | (stride << 12));
   }
   void ascend() { word(0xd1000000 | (stride << 12)); }
-  void budget() {
-    word(0x714004ff);
+  void check_index() {
+    word(0xeb05005f);  // cmp x2, x5 (unsigned, before narrowing)
     leave_if(2);
-  }  // cmp w7, #4096
-  void access(bool write) {
-    word(0x6b05005f);
-    leave_if(2);
-    word(write ? 0xb8225883 : 0xb8a25882);
   }
+  void access(bool write) { word(write ? 0xb8225883 : 0xb8a25882); }
   void finish_body() {
     word(0xb9000026 | ((stride - 3) << 10));
     word(0xb9000027 | ((stride - 1) << 10));
@@ -700,9 +734,11 @@ struct Body : Assembler {
     word(max_trips);
     leave_if(0x83);
   }
-  void access(bool write) {
+  void check_index() {
     emit({0x39, 0xc8});
     leave_if(0x83);
+  }
+  void access(bool write) {
     if (write)
       emit({0x41, 0x89, 0x14, 0x80});
     else
@@ -722,8 +758,8 @@ struct RecordBody : Body {
   void field(U slot, bool write) {
 #if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
     word(0x7201085f);
-    leave_if(1);  // high bit or either low tag bit
-    word(0x7100005f);
+    // Valid references have no tag bits set and are nonzero.
+    word(0x7a400844);  // ccmp w2, #0, #4, eq
     leave_if(0);
     word(0x8b224088);
     word(0xb85fc109);
@@ -815,9 +851,8 @@ struct RecordBody : Body {
   }
   void tagged_math(Op op) {
 #if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
-    word(0x7200005f);
-    leave_if(0);
-    word(0x7200007f);
+    word(0x0a030048);  // and w8, w2, w3
+    word(0x7200011f);  // tst w8, #1: both operands must be small
     leave_if(0);
     if (op == Op::Gt) {
       word(0xeb03005f);
@@ -1015,10 +1050,7 @@ bool compile_record(Recursive& r, const Unit& u, U id, RecordBody& a,
           break;
         }
         recursive = true;
-        a.budget();
-        load(r.stride - 4);
-        a.load(Operand::literal(0), 3);
-        a.compare(Op::Ne, true);
+        a.call_guard();
         a.charge(1);
         cost = 0;
         load(top - 1);
@@ -1039,7 +1071,7 @@ bool compile_record(Recursive& r, const Unit& u, U id, RecordBody& a,
     }
     if (!merge(pc + 1)) return false;
     a.charge(cost);
-    r.snapshots[pc] = {0, depth[pc] - f.locals};
+    r.snapshots[pc] = {0, uint16_t(depth[pc] - f.locals)};
     while (!a.exits.empty()) fail.push_back({a.take(), pc});
   }
   for (auto e : jumps) a.link(e.site, labels[e.pc]);
@@ -1050,6 +1082,57 @@ bool compile_record(Recursive& r, const Unit& u, U id, RecordBody& a,
   }
   return recursive && (!r.fields.empty() || r.layout != UINT32_MAX);
 }
+
+// Private recursive convention. Keep local and expression slots in
+// caller-saved x9..x15 within a basic block. Materialize the live set
+// before a call or join and the pre-instruction set on a side exit.
+struct FrameValues {
+  Body& a;
+  U first;
+  U cached = 0;
+  U forwarded = UINT32_MAX, after = 0;
+
+  void load(Operand v, U dst = 2) {
+    if (!v.immediate) {
+      U slot = U(v.data);
+      if (dst == 2 && slot == forwarded && a.pos() == after) return;
+#if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
+      if (cached & (1u << slot)) {
+        a.word(0xaa0003e0 | ((9 + slot - first) << 16) | dst);
+        return;
+      }
+#endif
+    }
+    a.load(v, dst);
+  }
+  void store(U slot) {
+#if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
+    if (slot >= first && slot - first < 7) {
+      a.word(0xaa0203e0 | (9 + slot - first));
+      cached |= 1u << slot;
+    } else
+#endif
+      a.store(slot);
+    forwarded = slot;
+    after = a.pos();
+  }
+  void spill(U mask) {
+#if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
+    while (mask) {
+      U slot = std::countr_zero(mask);
+      a.word(0xb9000000 | (slot << 10) | (9 + slot - first));
+      mask &= mask - 1;
+    }
+#else
+    (void)mask;
+#endif
+  }
+  void flush() {
+    spill(cached);
+    cached = 0;
+    forwarded = UINT32_MAX;
+  }
+};
 
 bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
   auto& f = *r.fn;
@@ -1063,7 +1146,7 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
   std::vector<U> incoming(n, UINT32_MAX);
   std::vector<U> labels(n, UINT32_MAX), returns, joins(n);
   struct Edge {
-    U loc, pc, uncharged = 0;
+    U loc, pc, uncharged = 0, spill = 0;
   };
   std::vector<Edge> jumps, fail;
   bool self_call = false;
@@ -1078,18 +1161,25 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
   }
   a.stride = r.stride;
   U begin = a.wrapper();
-  if (top > f.arity) {
-    a.load(Operand::literal(empty));
-    for (U j = f.arity; j < top; j++) a.store(j);
-  }
+  FrameValues slots{a, f.arity};
+  const U locals = (1u << f.locals) - 1;
   bool reachable = true;
   bool is_array[limit] = {};
+  // The array view cannot change in this region, including across self
+  // calls. Facts from a single predecessor are discarded at every join.
+  // Hoist literal bounds in the unconditional prefix to the region
+  // entry. A short view takes the VM path before any native store.
+  bool prefix = true;
+  U known_length = r.required_length;
+  U checked_pc = UINT32_MAX;
   U pending = 0;
   for (U pc = 0; pc < n; ++pc) {
     if (joins[pc]) {
       if (reachable && top != f.locals) return false;
       a.charge(pending);
       pending = 0;
+      slots.flush();
+      known_length = r.required_length;
       assigned = reachable ? assigned & incoming[pc] : incoming[pc];
       reachable = true;
       top = f.locals;
@@ -1099,9 +1189,20 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
     auto ins = f.op(pc);
     U arg = ins.a, depth = top - f.locals;
     auto op = ins.op;
+    if (op == Op::Jump || op == Op::Call || op == Op::Return ||
+        (op >= Op::Eq && op <= Op::Ge))
+      prefix = false;
+    // A popped temporary may still have a register but is no longer
+    // part of the operand stack. A literal or alias can reuse its slot.
+    U live = locals;
+    for (U j = f.locals; j < top; ++j)
+      if (!values[j].immediate) live |= 1u << U(values[j].data);
+    slots.cached &= live;
+    U before_regs = slots.cached;
     auto before = values;
     auto snapshot = [&](U site) {
-      r.snapshots[site] = {U(r.values.size()), depth};
+      r.snapshots[site] = {uint16_t(r.values.size()), uint16_t(depth),
+                           assigned};
       r.values.insert(r.values.end(), before.begin() + f.locals,
                       before.begin() + f.locals + depth);
     };
@@ -1112,7 +1213,7 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
       if (slot == f.locals && pc + 2 < n && !joins[pc + 1] && !joins[pc + 2] &&
           f.op(pc + 1).op == Op::Store && f.op(pc + 2).op == Op::Pop)
         dest = f.op(pc + 1).a;
-      if (dest < limit) a.store(dest);
+      if (dest < limit) slots.store(dest);
       values[slot] = Operand::slot(dest);
     };
     r.high = std::max(r.high, top);
@@ -1141,8 +1242,8 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
           return false;
         if (depth != 1) return false;
         if (values[top - 1].immediate || U(values[top - 1].data) != arg) {
-          a.load(values[top - 1]);
-          a.store(arg);
+          slots.load(values[top - 1]);
+          slots.store(arg);
         }
         assigned |= 1u << arg;
         values[top - 1] = Operand::slot(arg);
@@ -1157,17 +1258,27 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
         U k = write ? 3 : 2;
         if (depth < k || !is_array[top - k] || !ints(k - 1)) return false;
         top -= k;
-        a.load(values[top + 1]);
-        if (write) a.load(values[top + 2], 3);
+        slots.load(values[top + 1]);
+        if (write) slots.load(values[top + 2], 3);
+        auto index = values[top + 1];
+        if (prefix && index.immediate && U(index.data) < UINT16_MAX) {
+          known_length = std::max(known_length, U(index.data) + 1);
+          r.required_length = uint16_t(known_length);
+        }
+        if (pc != checked_pc &&
+            (!index.immediate || U(index.data) >= known_length)) {
+          a.check_index();
+          if (index.immediate && index.data >= 0)
+            known_length = U(index.data) + 1;
+        }
         a.access(write);
         if (write) {
           if (pc + 1 >= n || f.op(pc + 1).op != Op::Pop) {
-            a.load(values[top + 2]);
+            slots.load(values[top + 2]);
             result(top);
           }
         } else {
-          a.load(Operand::literal(0), 3);
-          a.arithmetic(Op::Add);  // guard a full i32 load before unboxing
+          a.check_loaded_int();
           result(top);
         }
         is_array[top] = false;
@@ -1183,8 +1294,64 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
       case Op::BitOr:
       case Op::BitXor:
         if (!ints(2)) return false;
-        a.load(values[top - 2]);
-        a.load(values[top - 1], 3);
+#if defined(__aarch64__) || defined(SJ_TEST_EMIT_ARM64)
+        // An immediately consumed index can use one full-width unsigned
+        // comparison for the small-int range, nonnegativity and bounds.
+        // A failed guard resumes BEFORE arithmetic, including its cost.
+        if (depth >= 3 && is_array[top - 3] &&
+            (op == Op::Add || op == Op::Sub || op == Op::Mul)) {
+          U next = pc + 1;
+          auto factor = values[top - 1];
+          U offset = 0;
+          // For k > d >= 0, 0 <= x*k+d < count also proves x*k
+          // fits the signed small-int range. No intermediate may escape.
+          if (op == Op::Mul && factor.immediate && factor.data > 0 &&
+              next + 1 < n && !joins[next] && !joins[next + 1] &&
+              f.op(next).op == Op::Int && f.op(next).flags == 1 &&
+              f.op(next + 1).op == Op::Add) {
+            Value v{f.op(next).a};
+            if (v.small() && U(v.small_int()) < U(factor.data)) {
+              offset = U(v.small_int());
+              next += 2;
+            }
+          }
+          if (next < n && !joins[next] &&
+              (f.op(next).op == Op::Load || f.op(next).op == Op::Int) &&
+              next + 1 < n && !joins[next + 1] && f.op(next + 1).op == Op::Set)
+            checked_pc = next + 1;
+          else if (next < n && !joins[next] && f.op(next).op == Op::Get)
+            checked_pc = next;
+          if (checked_pc > pc && checked_pc < n) {
+            slots.load(values[top - 2]);
+            if (op == Op::Mul && factor.immediate && factor.data > 0 &&
+                std::has_single_bit(U(factor.data))) {
+              if (offset) slots.load(Operand::literal(I(offset)), 3);
+              // add x2, x3 (or xzr), x2, lsl #shift
+              a.word((offset ? 0x8b020062u : 0x8b0203e2u) |
+                     (U(std::countr_zero(U(factor.data))) << 10));
+            } else {
+              slots.load(factor, 3);
+              a.word(op == Op::Mul   ? 0x9b037c42
+                     : op == Op::Add ? 0x8b030042
+                                     : 0xcb030042);
+              if (offset) {
+                slots.load(Operand::literal(I(offset)), 3);
+                a.word(0x8b030042);
+              }
+            }
+            a.check_index();
+            snapshot(pc);
+            fail.push_back({a.take(), pc, pending, before_regs});
+            pending += next - pc - 1;
+            pc = next - 1;
+            result(top - 2);
+            --top;
+            break;
+          }
+        }
+#endif
+        slots.load(values[top - 2]);
+        slots.load(values[top - 1], 3);
         a.arithmetic(op);
         result(top - 2);
         --top;
@@ -1201,10 +1368,11 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
         if ((test.op != Op::JumpTrue && test.op != Op::JumpFalse) ||
             test.a <= pc)
           return false;
+        slots.flush();
         a.charge(pending + 2);
         pending = 0;
-        a.load(values[top - 2]);
-        a.load(values[top - 1], 3);
+        slots.load(values[top - 2]);
+        slots.load(values[top - 1], 3);
         a.compare(op, test.op == Op::JumpTrue);
         top -= 2;
         incoming[test.a] &= assigned;
@@ -1213,6 +1381,7 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
       }
       case Op::Jump:
         if (depth || arg <= pc || ins.flags) return false;
+        slots.flush();
         a.charge(pending + 1);
         pending = 0;
         incoming[arg] &= assigned;
@@ -1230,30 +1399,33 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
         a.charge(pending);
         pending = 0;
         snapshot(pc);
-        a.budget();
-        a.load(Operand::slot(r.stride - 4));
-        a.load(Operand::literal(0), 3);
-        a.compare(Op::Ne, true);
+        a.call_guard();
         a.charge(1);
         top -= ins.b;
-        for (U j = 0; j < ins.b; j++) {
-          a.load(values[top + j]);
+        // The verified array parameter always aliases the same view.
+        // Its base and count already live in registers for the entire call.
+        for (U j = r.array ? 1 : 0; j < ins.b; j++) {
+          slots.load(values[top + j]);
           a.store(r.stride + j);
         }
+        // Argument temporaries have already reached the child frame.
+        // The suspended caller only needs the operands below them.
+        slots.cached &= (1u << top) - 1;
+        slots.flush();
         a.put(r.stride - 2, I(pc));
         a.invoke(begin);
         self_call = true;
         is_array[top] = false;
 
         result(top++);
-        while (!a.exits.empty()) fail.push_back({a.take(), pc});
+        while (!a.exits.empty()) fail.push_back({a.take(), pc, 0, before_regs});
         continue;
       }
       case Op::Return:
         if (depth != 1 || !ints(1)) return false;
         a.charge(pending + 1);
         pending = 0;
-        a.load(values[top - 1]);
+        slots.load(values[top - 1]);
         returns.push_back(a.branch());
         reachable = false;
         continue;
@@ -1263,7 +1435,8 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
     if (!a.exits.empty()) {
       snapshot(pc);
       // Guard exits resume before the faulting opcode, preserving prior writes.
-      while (!a.exits.empty()) fail.push_back({a.take(), pc, pending});
+      while (!a.exits.empty())
+        fail.push_back({a.take(), pc, pending, before_regs});
     }
     ++pending;
   }
@@ -1274,8 +1447,17 @@ bool compile_body(Recursive& r, const Unit& unit, U id, Body& a) {
   }
   for (U at : returns) a.link(at, a.pos());
   a.return_value(false);
+  // Multiple guards of one instruction share the same cold continuation.
+  U last = UINT32_MAX, target = 0;
   for (auto e : fail) {
-    a.link(e.loc, a.pos());
+    if (last == e.pc) {
+      a.link(e.loc, target);
+      continue;
+    }
+    last = e.pc;
+    target = a.pos();
+    a.link(e.loc, target);
+    slots.spill(e.spill);
     a.charge(e.uncharged);
     a.put(r.stride - 2, ~I(e.pc));
     a.return_value(true);
@@ -1380,7 +1562,11 @@ bool RegionJit::recurse(const Unit& unit, U id, Heap& heap,
     view.count = arena.shape;
   } else if (r.array) {
     view = heap.loop_view(first);
-    if (view.layout != Heap::LoopView::Integers) return true;
+    if (view.layout != Heap::LoopView::Integers ||
+        view.count < r.required_length)
+      return true;
+    // Larger indices require VM numbers even when the backing view is larger.
+    view.count = std::min(view.count, 1u << 30);
   }
   for (U i = r.array || tagged; i < fn.arity; i++)
     if (!stack[base + i].small()) return true;
@@ -1435,8 +1621,18 @@ bool RegionJit::recurse(const Unit& unit, U id, Heap& heap,
         stack.push_back(Value{U(data[j])});
         continue;
       }
+      // Only definitely assigned locals can ever be loaded in this
+      // verified forward CFG. Rebuild nils here, not on every native entry.
+      if (j < fn.locals && !(saved.assigned & (1u << j))) {
+        stack.push_back(Value{});
+        continue;
+      }
       auto operand = j < fn.locals ? Operand::slot(j)
                                    : r.values[saved.start + j - fn.locals];
+      if (r.array && !operand.immediate && operand.data == 0) {
+        stack.push_back(first);
+        continue;
+      }
       I v = operand.immediate ? operand.data : data[operand.data];
       stack.push_back(v == empty    ? Value{}
                       : v == buffer ? first

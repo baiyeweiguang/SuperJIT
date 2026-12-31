@@ -90,7 +90,9 @@ class Parser {
   uint32_t last_line = 1;
   Module module;
   uint32_t fid = 0;
-  std::unordered_map<std::string, uint32_t> pool;
+  // The module owns the bytes. IDs survive vector growth, including moves
+  // of short strings whose data lives inside the string object.
+  std::vector<uint32_t> pool;
   std::unordered_set<std::string> names;
   std::unordered_map<std::string, Expr> globals;
   std::vector<Binding> locals;
@@ -147,9 +149,30 @@ class Parser {
   }
   void patch(uint32_t at) { fn().code[at].a = pc(); }
   uint32_t intern(Text s) {
-    auto [it, fresh] = pool.try_emplace(std::string(s), module.strings.size());
-    if (fresh) module.strings.push_back(it->first);
-    return it->second;
+    auto& strings = module.strings;
+    const auto id = uint32_t(strings.size());
+    if (id < 8) {
+      for (uint32_t i = 0; i < id; ++i)
+        if (strings[i] == s) return i;
+    } else {
+      // Powers of two, triangular probing and at least 25% empty slots.
+      auto slot = [&](Text text) -> uint32_t& {
+        auto mask = pool.size() - 1;
+        auto n = std::hash<Text>{}(text)&mask;
+        for (size_t step = 1; pool[n] && strings[pool[n] - 1] != text; ++step)
+          n = (n + step) & mask;
+        return pool[n];
+      };
+      if (id >= pool.size() * 3 / 4) {
+        pool.assign(pool.empty() ? 16 : pool.size() * 2, 0);
+        for (uint32_t i = 0; i < id; ++i) slot(strings[i]) = i + 1;
+      }
+      auto& index = slot(s);
+      if (index) return index - 1;
+      index = id + 1;
+    }
+    strings.emplace_back(s);
+    return id;
   }
   Token take() {
     Token prior = tok;

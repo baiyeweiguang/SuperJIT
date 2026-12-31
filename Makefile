@@ -31,7 +31,15 @@ endif
 endif
 endif
 endif
+ifeq ($(shell uname -s),Darwin)
+ifeq ($(findstring sanitize,$(CXXFLAGS) $(LDFLAGS)),)
+CLI_LAYOUT ?= 1
+endif
 ifeq ($(CLI_LAYOUT),1)
+LAYOUT := $(OUT)/cli.order
+CLI_FLAGS += -Wl,-order_file,$(LAYOUT)
+endif
+else ifeq ($(CLI_LAYOUT),1)
 LAYOUT := src/cli-optional.ld src/cli-text.ld src/cli-data.ld
 CLI_FLAGS += -Wl,-z,now $(addprefix -Wl$(comma)-T$(comma),$(LAYOUT))
 endif
@@ -45,9 +53,18 @@ SRC := $(filter-out src/main.cpp src/zygote.cpp src/ipc_cli.cpp src/lazy_math.cp
 BASE := $(addprefix $(OUT)/,heap.o imports.o engine.o compiler.o vm.o numeric.o builtins.o functions.o)
 OBJ := $(BASE) $(filter-out $(BASE),$(patsubst src/%.cpp,$(OUT)/%.o,$(SRC)))
 CLI := $(OUT)/main.o $(OUT)/zygote.o
+# Derive Mach-O names from this build, including the selected libc++ ABI.
+# Restrict ordering to the CLI. Keep optional compilers, tools and reporting
+# out of the startup cluster. The linker still dead-strips unused functions.
+NM ?= nm
+$(OUT)/cli.order: $(CLI) $(BASE) $(OUT)/os.o $(OUT)/jit.o Makefile
+	$(NM) -p $(filter %.o,$^) > $@.nm
+	awk '$$2 ~ /^[Tt]$$/ && $$3 ~ /^(_main$$|__?Z.*2sj)/ && \
+	     $$3 !~ /cold|encode_issue|describe_tools|5stats|append_stats|append_counter|compile_record|Recursive|Assembler|RecordBody|translate|RegionJit[57](prepare|enter|recurse)|dump/ && \
+	     !seen[$$3]++ {print $$3}' $@.nm > $@
+	$(RM) $@.nm
 ifeq ($(LAZY_MATH),1)
 MATH_OBJ := $(OUT)/lazy_math.o
-NM ?= nm
 # Derive the linker list and the wrappers from a single set of typed definitions.
 CLI_FLAGS += $(shell $(NM) $(OUT)/lazy_math.o | sed -n 's/.* T __wrap_/ -Wl,--wrap=/p')
 $(OUT)/lazy_math.o: src/lazy_math.cpp Makefile | $(OUT)
@@ -64,7 +81,7 @@ endif
 test: check
 ipc-cli: $(if $(filter build,$(OUT)),superjit-ipc-cli,$(OUT)/superjit-ipc-cli)
 clean:
-	$(RM) $(OBJ) $(CLI) $(MATH_OBJ) $(OBJ:.o=.d) $(CLI:.o=.d) $(MATH_OBJ:.o=.d) $(OUT)/sj $(OUT)/libsuperjit.a $(OUT)/superjit-ipc-cli $(OUT)/example-host $(OUT)/embed.o.cobj
+	$(RM) $(OUT)/cli.order $(OUT)/cli.order.nm $(OBJ) $(CLI) $(MATH_OBJ) $(OBJ:.o=.d) $(CLI:.o=.d) $(MATH_OBJ:.o=.d) $(OUT)/sj $(OUT)/libsuperjit.a $(OUT)/superjit-ipc-cli $(OUT)/example-host $(OUT)/embed.o.cobj
 ifeq ($(OUT),build)
 	@for f in sj superjit-ipc-cli; do if test -L "$$f"; then $(RM) "$$f"; fi; done
 endif

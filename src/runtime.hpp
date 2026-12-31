@@ -17,6 +17,7 @@ using namespace std::literals;
 using Text = std::string_view;
 using Args = std::span<const Value>;
 using Clock = std::chrono::steady_clock;
+void append_counter(std::string& out, Text prefix, uint64_t value);
 struct Tool {
   unsigned arity;
   Engine::Callback callback;
@@ -122,7 +123,7 @@ struct Runtime {
   Value method(Text name, Args a);
   Value exec(const Unit* entry, Text target);
   Value call_value(Value callee, Args arguments);
-  std::string stats() const;
+  void append_stats(std::string& out) const;
   Runtime(const Config& c, Heap& heap, size_t limit)
       : cfg(c),
         h(heap),

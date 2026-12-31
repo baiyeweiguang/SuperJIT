@@ -6,6 +6,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <optional>
 #include <string_view>
 #include <system_error>
 #include <vector>
@@ -33,6 +35,7 @@
 #include <link.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -141,7 +144,10 @@ struct Listener {
         "bind");  // Never remove someone else's socket, even if it looks stale.
     check(lstat(path.c_str(), &bound), "lstat");
     check(chmod(path.c_str(), 0600), "chmod");
-    check(listen(fd, max_peers), "listen");
+    // A fork can stall accept during a burst. Allow a bounded kernel
+    // backlog without allocating additional Peer objects or workers.
+    constexpr int backlog = std::min<int>(SOMAXCONN, 4 * max_peers);
+    check(listen(fd, backlog), "listen");
   }
   ~Listener() {
     drop(fd);
@@ -245,11 +251,14 @@ struct Header {
   std::chrono::milliseconds timeout = default_timeout;
 };
 
-Header envelope(std::string_view json) {
+Header envelope(std::string_view json,
+                std::optional<Engine::Decoded>& decoded) {
   // Most envelopes contain a small function call. Bound the decoding
   // workspace by the actual frame while preserving the large-frame cap.
-  Heap h(std::min(16 * frame_limit, 4096 + 16 * json.size()));
+  auto& h =
+      decoded.emplace(std::min(16 * frame_limit, 4096 + 16 * json.size())).heap;
   auto obj = json_parse(h, json);
+  decoded->object = obj;
   if (h.kind(obj) != Kind::Object || h.size(obj) > 32)
     throw std::invalid_argument("object required");
   // Reject ambiguous protocol fields. Application data stays byte-for-byte
@@ -313,6 +322,10 @@ struct Peer {
   std::vector<pid_t> tools;
   bool reaped = false;
   Clock::time_point deadline;
+  // Only anonymous requests can wait for admission. A named request is
+  // either immediately visible to status/cancel or rejected.
+  uint64_t ticket = 0;
+  Clock::time_point admit_until;
   std::string input, output, id, outcome, watching;
   EffectLog effects;
   std::size_t sent = 0;
@@ -329,7 +342,16 @@ struct Peer {
     }
     input.clear();
     watching.clear();
+    // Most local replies fit in one nonblocking write. Only construct
+    // a contiguous frame for a short write or a slow reader.
+    auto len = htonl(static_cast<uint32_t>(data.size()));
+    iovec parts[] = {{&len, sizeof len}, {data.data(), data.size()}};
+    auto n = writev(socket, parts, 2);
+    if (n == static_cast<ssize_t>(sizeof len + data.size()) ||
+        (n < 0 && errno != EAGAIN && errno != EINTR))
+      return reset();
     output = frame(data);
+    sent = n > 0 ? size_t(n) : 0;
     deadline = Clock::now() + io_limit;
   }
   // Stop all members before releasing the leader's PID. An exiting worker
@@ -359,12 +381,15 @@ class Dispatcher {
   Listener listener;
   Engine engine;
   int owner;
+  const pid_t dispatcher = getpid();
   rlim_t budget;
-  std::array<Peer, max_peers> peers;
+  // Grows only at the end of a poll iteration, after all references
+  // into the previous poll set have expired.
+  std::vector<Peer> peers;
   std::deque<Finished> history;
   std::size_t retained = 0;
   unsigned active = 0;
-  uint64_t serial = 0, submitted = 0;
+  uint64_t serial = 0, submitted = 0, sequence = 0;
 
   Peer* find(const std::string& id) {
     for (auto& other : peers)
@@ -378,11 +403,15 @@ class Dispatcher {
     return nullptr;
   }
 
-  [[noreturn]] void execute(Peer& peer, int fd, pid_t parent) {
+  [[noreturn]] void execute(Peer& peer, int fd, pid_t parent,
+                            const Engine::Decoded* decoded) {
     signal(SIGTERM, SIG_DFL);
     signal(SIGINT, SIG_DFL);
     signal(SIGHUP, SIG_DFL);
-    if (setpgid(0, 0) || fcntl(fd, F_SETFD, FD_CLOEXEC)) _exit(126);
+    if (setpgid(0, 0)) _exit(126);
+#ifndef __linux__
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC)) _exit(126);
+#endif
 #ifdef __linux__
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 ||
         prctl(PR_SET_CHILD_SUBREAPER, 1) != 0)
@@ -392,15 +421,17 @@ class Dispatcher {
     close(owner);
     drop(listener.fd);
     for (auto& other : peers) {
-      drop(other.socket);
-      drop(other.worker);
+      // Do not dirty inherited peer storage in the worker.
+      if (other.socket >= 0) close(other.socket);
+      if (other.worker >= 0) close(other.worker);
     }
     ipc::group_channel = fd;
     ipc::on_effect = publish;
     try {
       std::string response =
           limit_worker(budget)
-              ? engine.request(std::string_view(peer.input).substr(4))
+              ? engine.request(std::string_view(peer.input).substr(4), nullptr,
+                               decoded)
               : failure("LIMIT", "Cannot apply worker memory limit");
       if (response.size() > frame_limit - 256)
         response = failure("OUTPUT_LIMIT", "Worker response exceeds IPC limit");
@@ -412,34 +443,74 @@ class Dispatcher {
     }
   }
 
-  void launch(Peer& p, const Header& h) {
+  void launch(Peer& p, const Header& h, const Engine::Decoded& decoded) {
+    auto now = Clock::now();
+    p.deadline = now + h.timeout;
     if (active >= max_jobs) {
-      p.answer(failure("BUSY", "No free worker slots"));
+      // Keep the existing worker and peer caps. Bound queued input to
+      // sixteen small frames and leave capacity for control messages.
+      if (h.id.empty() && p.input.size() <= 16384 && h.timeout > 8ms &&
+          std::count_if(peers.begin(), peers.end(), [](const Peer& q) {
+            return q.ticket != 0;
+          }) < max_peers / 2) {
+        p.ticket = ++sequence;
+        p.admit_until = now + 8ms;
+      } else
+        p.answer(failure("BUSY", "No free worker slots"));
       return;
     }
-    p.id = h.id;
+    start(p, h.id, &decoded);
+  }
+
+  void admit() {
+    for (;;) {
+      Peer* front = nullptr;
+      for (auto& q : peers)
+        if (q.ticket && (!front || q.ticket < front->ticket)) front = &q;
+      if (!front) return;
+      bool expired = Clock::now() >= front->admit_until;
+      if (!expired && active >= max_jobs) return;
+      front->ticket = 0;
+      if (expired) {
+        front->answer(failure("BUSY", "No free worker slots"));
+        continue;
+      }
+      try {
+        // Keep only the bounded wire frame while queued. Re-decode in
+        // the child instead of retaining a heap per waiting client.
+        start(*front, {}, nullptr);
+      } catch (const std::exception&) {
+        front->answer(failure("UNAVAILABLE", "Could not start task"));
+      }
+    }
+  }
+
+  void start(Peer& p, const std::string& id, const Engine::Decoded* decoded) {
+    p.id = id;
     if (p.id.empty()) {
       do {
         p.id = "task-" + std::to_string(++serial);
       } while (find(p.id) || recent(p.id));
-    }
-    if (find(p.id) || recent(p.id)) {
+    } else if (find(p.id) || recent(p.id)) {
       p.answer(failure("DUPLICATE", "Task ID already used"));
       return;
     }
     int link[2];
+#ifdef __linux__
+    check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, link),
+          "socketpair");
+#else
     check(socketpair(AF_UNIX, SOCK_STREAM, 0, link), "socketpair");
     if (!nonblocking(link[0])) {
       close(link[0]);
       close(link[1]);
       throw std::runtime_error("worker socket");
     }
-    auto parent = getpid();
-    p.deadline = Clock::now() + h.timeout;
+#endif
     pid_t child = fork();
     if (child == 0) {
       close(link[0]);
-      execute(p, link[1], parent);
+      execute(p, link[1], dispatcher, decoded);
     }
     close(link[1]);
     if (child < 0) {
@@ -457,8 +528,9 @@ class Dispatcher {
 
   void handle(Peer& p) {
     Header h;
+    std::optional<Engine::Decoded> decoded;
     try {
-      h = envelope(std::string_view(p.input).substr(4));
+      h = envelope(std::string_view(p.input).substr(4), decoded);
     } catch (const std::exception&) {
       p.answer(failure(
           "BAD_REQUEST",
@@ -476,7 +548,7 @@ class Dispatcher {
     } else if (h.op == "run" || h.op == "call" || h.op == "check" ||
                h.op == "describe") {
       try {
-        launch(p, h);
+        launch(p, h, *decoded);
       } catch (const std::exception&) {
         p.answer(failure("UNAVAILABLE", "Could not start task"));
       }
@@ -516,7 +588,8 @@ class Dispatcher {
     char buf[8192];
     auto n = read(p.socket, buf, sizeof(buf));
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
-    if (n <= 0 || p.pid > 0 || !p.watching.empty()) return p.disconnect();
+    if (n <= 0 || p.pid > 0 || p.ticket || !p.watching.empty())
+      return p.disconnect();
     p.input.append(buf, n);
     if (p.input.size() < 4) return;
     uint32_t len;
@@ -532,7 +605,7 @@ class Dispatcher {
 
   void worker_ready(Peer& p) {
     char buf[16384];
-    auto n = read(p.worker, buf, sizeof(buf));
+    auto n = recv(p.worker, buf, sizeof(buf), MSG_DONTWAIT);
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
     if (n <= 0) {
       p.terminate(n == 0 ? "returned" : "failed");
@@ -553,7 +626,7 @@ class Dispatcher {
         else
           return p.terminate("failed");
         p.input.erase(0, 1 + sizeof(pid_t));
-        if (write(p.worker, "!", 1) != 1) p.terminate("failed");
+        if (send(p.worker, "!", 1, MSG_DONTWAIT) != 1) p.terminate("failed");
       } else if (p.input.size() >= 5 && p.input.front() == '@') {
         uint32_t len;
         std::memcpy(&len, p.input.data() + 1, sizeof(len));
@@ -563,7 +636,7 @@ class Dispatcher {
         if (!p.effects.record(std::string_view(p.input).substr(5, len)))
           return p.terminate("failed");
         p.input.erase(0, 5 + len);
-        if (write(p.worker, "!", 1) != 1) p.terminate("failed");
+        if (send(p.worker, "!", 1, MSG_DONTWAIT) != 1) p.terminate("failed");
       }
     }
   }
@@ -576,13 +649,27 @@ class Dispatcher {
   }
 
   void reap(Peer& p) {
-    // The child closes its dedicated result descriptor on _exit. After EOF
-    // wait directly to avoid adding a timer tick to every short request.
+    // Socket EOF may precede process exit. Under contention, let the
+    // poll loop watch the exiting child while other clients make progress.
+    // A confirmed reply still requires waitpid and process-group cleanup.
     if (!p.reaped) {
-      auto waited =
-          waitpid(p.pid, nullptr, p.outcome == "returned" ? 0 : WNOHANG);
+      bool returned = p.outcome == "returned";
+      bool block = returned;
+#ifdef SYS_pidfd_open
+      if (active > 1 || p.worker >= 0) block = false;
+#endif
+      auto waited = waitpid(p.pid, nullptr, block ? 0 : WNOHANG);
+#ifdef SYS_pidfd_open
+      if (!waited && returned && p.worker < 0) {
+        // Reuse the now-closed result socket's poll slot. Already exited
+        // workers need neither a new descriptor nor another poll cycle.
+        p.worker = int(syscall(SYS_pidfd_open, p.pid, 0));
+        if (p.worker < 0) waited = waitpid(p.pid, nullptr, 0);
+      }
+#endif
       if (waited == 0 || (waited < 0 && errno == EINTR)) return;
       if (waited < 0) check(-1, "waitpid");
+      drop(p.worker);
       p.reaped = true;
     }
     if (!group_gone(p.pid) ||
@@ -626,27 +713,32 @@ class Dispatcher {
     // Do not decode/re-encode the result through host numeric types.
     reply.pop_back();
     if (reply.find(",\"effects\":") == std::string::npos) reply += effects;
-    reply += fields + "}";
+    reply.append(fields).push_back('}');
     p.answer(std::move(reply));
   }
 
-  void accept_peer() {
+  bool accept_peer(std::size_t slot) {
+#ifdef __linux__
+    int fd =
+        accept4(listener.fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+#else
     int fd = accept(listener.fd, nullptr, nullptr);
+#endif
     if (fd < 0) {
       if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED)
         check(fd, "accept");
-      return;
+      return false;
     }
-    if (nonblocking(fd)) {
-      for (auto& p : peers) {
-        if (p.socket < 0 && p.pid < 0) {
-          p.socket = fd;
-          p.deadline = Clock::now() + io_limit;
-          return;
-        }
-      }
+#ifndef __linux__
+    if (!nonblocking(fd)) {
+      close(fd);
+      return false;
     }
-    close(fd);
+#endif
+    if (slot == peers.size()) peers.emplace_back();
+    peers[slot].socket = fd;
+    peers[slot].deadline = Clock::now() + io_limit;
+    return true;
   }
 
  public:
@@ -684,16 +776,15 @@ class Dispatcher {
     while (!stopping) {
       // Keep the client socket open while the task is running so EOF
       // can cancel it. A slow reader never blocks unrelated tasks.
-      std::array<pollfd, 2 + 2 * max_peers> fds{};
+      std::array<pollfd, 2 + 2 * max_peers> fds;
       fds[0] = {owner, POLLIN, 0};
-      fds[1] = {listener.fd, POLLIN, 0};
       auto now = Clock::now();
       auto next = now + 1s;
       for (auto& p : peers) {
         if (p.pid > 0) {
           if (p.deadline <= now) p.terminate("timed_out");
-          if (!p.outcome.empty()) reap(p);
-        } else if (p.socket >= 0 && p.deadline <= now) {
+          if (!p.outcome.empty() && p.worker < 0) reap(p);
+        } else if (p.socket >= 0 && !p.ticket && p.deadline <= now) {
           if (p.watching.empty())
             p.reset();
           else
@@ -701,32 +792,79 @@ class Dispatcher {
         }
       }
       unsigned i = 2;
+      auto slot = peers.size();
       for (auto& p : peers) {
-        if (p.pid > 0 && !p.outcome.empty())
-          next = std::min(next, now + 1ms);
-        else if (p.socket >= 0)
+        if (p.socket < 0 && p.pid < 0 && slot == peers.size())
+          slot = (i - 2) / 2;
+        if (p.ticket)
+          next = std::min(next, active < max_jobs ? now : p.admit_until);
+        else if (p.pid > 0 && !p.outcome.empty()) {
+          if (p.worker < 0) next = std::min(next, now + 1ms);
+        } else if (p.socket >= 0)
           next = std::min(next, p.deadline);
         short events = p.output.empty() ? POLLIN : POLLOUT;
         fds[i++] = {p.socket, events, 0};
         fds[i++] = {p.worker, POLLIN, 0};
       }
+      // Apply backpressure in the listen queue. Accepting without a
+      // free slot would close a connected client before it can send.
+      fds[1] = {slot < max_peers ? listener.fd : -1, POLLIN, 0};
       auto timeout =
           std::chrono::ceil<std::chrono::milliseconds>(next - Clock::now())
               .count();
-      auto rc = poll(fds.data(), fds.size(),
+      auto rc = poll(fds.data(), i,
                      static_cast<int>(std::max<decltype(timeout)>(timeout, 0)));
       if (rc < 0 && errno == EINTR) continue;
       check(rc, "poll");
       if (fds[0].revents || stopping) return;
+      // Process disconnects and finish ready workers before admitting
+      // another batch. Never report BUSY for a slot already reclaimed.
       i = 2;
       for (auto& p : peers) {
-        auto client_events = fds[i++].revents, child_events = fds[i++].revents;
-        if (p.socket >= 0 && client_events) peer_ready(p, client_events);
+        auto& client = fds[i++];
+        auto child = fds[i++];
+        if (p.pid <= 0) {
+          if (p.ticket && client.revents) {
+            peer_ready(p, client.revents);
+            client.revents = 0;
+          }
+          continue;
+        }
+        if (p.socket >= 0 && client.revents) peer_ready(p, client.revents);
+        client.revents = 0;
+        if (!p.outcome.empty()) {
+          if (p.worker >= 0 && child.revents) reap(p);
+          continue;
+        }
         if (p.worker >= 0 && p.deadline <= Clock::now())
           p.terminate("timed_out");
-        if (p.worker >= 0 && child_events) worker_ready(p);
+        if (p.worker >= 0 && child.revents) {
+          worker_ready(p);
+          // The last bytes and EOF frequently arrive together. Limit the
+          // second read to hung-up sockets so large replies remain fair.
+          if (p.worker >= 0 && (child.revents & POLLHUP)) worker_ready(p);
+          if (p.outcome == "returned") reap(p);
+        }
       }
-      if (fds[1].revents) accept_peer();
+      admit();
+      i = 2;
+      for (auto& p : peers) {
+        auto events = fds[i].revents;
+        i += 2;
+        if (p.socket >= 0 && events) peer_ready(p, events);
+      }
+      // Fill free worker slots in a single poll cycle. Keep accepting
+      // control messages even when all workers are busy. Never consume
+      // more connections than we can track or skip the disconnect check.
+      if (fds[1].revents & POLLIN) {
+        unsigned budget = active < max_jobs ? max_jobs - active : 1;
+        while (slot < max_peers && accept_peer(slot) && --budget) {
+          do {
+            ++slot;
+          } while (slot < peers.size() &&
+                   (peers[slot].socket >= 0 || peers[slot].pid >= 0));
+        }
+      }
     }
   }
 };
