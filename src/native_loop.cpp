@@ -14,7 +14,7 @@
 #include "loop_asm.hpp"
 namespace sj {
 namespace loops {
-enum class Type { Int, Real, Byte, Array };
+enum class Type { Int, Real, Byte, Wide, Array };
 struct Ref {
   Type type;
   U slot;
@@ -29,13 +29,13 @@ struct Variable {
 };
 struct Array {
   View::Layout layout;
-  bool boxed, writable = false;
+  bool boxed, compact, writable = false, direct = false;
   std::vector<double> buffer;
 };
 constexpr U kShadowLimit = 8192;
 constexpr U kMaxOps = 384;
 constexpr U kBail = 1u << 31;
-bool is_num(Type t) { return t != Type::Array; }
+bool is_num(Type t) { return t != Type::Array && t != Type::Wide; }
 bool same(double a, double b) {
   return std::bit_cast<uint64_t>(a) == std::bit_cast<uint64_t>(b);
 }
@@ -199,13 +199,22 @@ struct Compiler {
       ref.type = stack.back().type;
     } else if (ctx.heap.read_real(v, d))
       ref.type = Type::Real;
+    else if (!v.small() && ctx.heap.numtype(v) == Num::I64)
+      ref.type = Type::Wide;
     else if (!v.small()) {
       View view = ctx.heap.loop_view(v);
       if (!view.layout || plan.arrays.size() >= kViews) return nullptr;
       ref = {Type::Array, U(plan.arrays.size())};
       bool boxed = real_array(ctx.heap, view);
-      plan.arrays.push_back(
-          {boxed ? View::Doubles : view.layout, boxed, false, {}});
+      bool compact =
+          view.layout == View::Tagged &&
+          ((*static_cast<U*>(view.data) & 0xfc000003u) == 0xa0000000u);
+      plan.arrays.push_back({boxed ? View::Doubles : view.layout,
+                             boxed,
+                             compact,
+                             false,
+                             false,
+                             {}});
     }
     if (ref.type != Type::Array) ++plan.slots;
     plan.vars.push_back({ins.a, global, internal, false, ref});
@@ -275,8 +284,21 @@ struct Compiler {
     size_t n = stack.size() - floor;
     switch (op) {
       case Op::Int:
-        return ins.flags == 1 && Value{ins.a}.small() &&
-               literal(Value{ins.a}.small_int(), Type::Int);
+        if (ins.flags == 1)
+          return Value{ins.a}.small() &&
+                 literal(Value{ins.a}.small_int(), Type::Int);
+        if (ins.a < unit.constants.size()) {
+          auto c = unit.constants[ins.a];
+          if (c.op == Op::Int && Num(c.b) == Num::I64) {
+            const auto& text = unit.module.strings.at(c.a);
+            int64_t value;
+            auto r = number_io::from_chars(text.data(),
+                                           text.data() + text.size(), value);
+            return r.ec == std::errc() && r.ptr == text.data() + text.size() &&
+                   literal(std::bit_cast<double>(value), Type::Wide);
+          }
+        }
+        return false;
       case Op::Float: {
         if (ins.a >= unit.constants.size()) return false;
         auto c = unit.constants[ins.a];
@@ -327,10 +349,24 @@ struct Compiler {
       case Op::Add:
       case Op::Sub:
       case Op::Mul:
+      case Op::Mod:
       case Op::Div: {
         if (n < 2) return false;
         auto rhs = pop(), lhs = pop();
+        bool l = lhs.type == Type::Wide, r = rhs.type == Type::Wide;
+        if (l || r ||
+            ((op == Op::Mod || op == Op::Div) && lhs.type == Type::Int &&
+             rhs.type == Type::Int)) {
+          if ((!l && lhs.type != Type::Int) || (!r && rhs.type != Type::Int))
+            return false;
+          cpu.load(lhs.slot, 0);
+          cpu.load(rhs.slot, 1);
+          guard(cpu.wide_math(op, l, r));
+          temp(l || r ? Type::Wide : Type::Int);
+          return true;
+        }
         if (!is_num(lhs.type) || !is_num(rhs.type)) return false;
+        if (op == Op::Mod) return false;
         bool real = lhs.type == Type::Real || rhs.type == Type::Real;
         if (!real && (op == Op::Div ||
                       (lhs.type == Type::Byte && rhs.type == Type::Byte)))
@@ -345,11 +381,22 @@ struct Compiler {
       case Op::Get: {
         if (n < 2) return false;
         auto key = pop(), a = pop();
-        if (a.type != Type::Array || key.type != Type::Int) return false;
+        if (a.type != Type::Array ||
+            (key.type != Type::Int && key.type != Type::Wide))
+          return false;
         auto kind = plan.arrays[a.slot].layout;
         cpu.load(key.slot, 0);
+        if (key.type == Type::Wide) guard(cpu.wide_index());
         guard(cpu.bounds(a.slot));
-        guard(cpu.get(kind));
+        if (plan.arrays[a.slot].compact) {
+          guard(cpu.compact_get());
+          temp(Type::Wide);
+          return true;
+        }
+        if (plan.arrays[a.slot].direct)
+          cpu.boxed_get([&](U pos) { guard(pos); });
+        else
+          guard(cpu.get(kind));
         temp(kind == View::Doubles ? Type::Real
              : kind == View::Bytes ? Type::Byte
                                    : Type::Int);
@@ -363,21 +410,25 @@ struct Compiler {
     if (ins.op == Op::Set) {
       if (stack.size() != 3) return false;
       auto val = pop(), key = pop(), arr = pop();
-      if (arr.type != Type::Array || key.type != Type::Int || !is_num(val.type))
+      if (arr.type != Type::Array ||
+          (key.type != Type::Int && key.type != Type::Wide) ||
+          val.type == Type::Array)
         return false;
       auto& a = plan.arrays[arr.slot];
       if (plan.expanded && !a.boxed) return false;
       if (a.boxed && val.type != Type::Real) return false;
       if (a.layout != View::Doubles && val.type == Type::Real) return false;
-      if (a.layout == View::Tagged && val.type != Type::Int) return false;
+      if (val.type == Type::Wide && a.layout != View::Tagged) return false;
+      if (a.layout == View::Tagged && val.type == Type::Byte) return false;
       a.writable = true;
       cpu.load(key.slot, 0);
+      if (key.type == Type::Wide) guard(cpu.wide_index());
       cpu.load(val.slot, 1);
       guard(cpu.bounds(arr.slot));
-      guard(cpu.set(a.layout));
+      guard(val.type == Type::Wide ? cpu.compact_set() : cpu.set(a.layout));
       return true;
     }
-    if (stack.size() != 1 || !is_num(stack.back().type) ||
+    if (stack.size() != 1 || stack.back().type == Type::Array ||
         stack.back().type == Type::Byte)
       return false;
     auto* v = variable(ins, true);
@@ -564,6 +615,47 @@ std::unique_ptr<NativeLoop> NativeLoop::compile(const Function& fn, U head,
       {}};
   if (plan->expanded) ++c.inlined;
   if (!c.translate()) return {};
+  // The discovery pass has seen every write, including inlined calls. Only
+  // read-only arrays can bypass the shadow and read immutable boxes directly.
+  bool reemit = false;
+  for (auto& a : plan->arrays)
+    if (a.boxed && !a.writable) {
+      a.direct = true;
+      reemit = true;
+    }
+  if (plan->slots > Machine::registers) {
+    // Prefer operands of nested loops over one-off setup and outer counters.
+    std::vector<U> weights(plan->back - plan->head + 1, 1);
+    for (U i = plan->head; i <= plan->back; i++) {
+      auto x = c.fn.code[i];
+      if (x.op == Op::Jump && x.a < i && x.a >= plan->head)
+        for (U j = x.a; j <= i; j++)
+          weights[j - plan->head] =
+              std::min(4096u, weights[j - plan->head] * 8);
+    }
+    std::vector<std::pair<U, Variable*>> scores;
+    for (auto& v : plan->vars) {
+      if (v.ref.type == Type::Array) continue;
+      U score = 0;
+      for (U i = plan->head; i <= plan->back; i++) {
+        auto x = c.fn.code[i];
+        if (x.a == v.index &&
+            (v.global ? (x.op == Op::Global || x.op == Op::SetGlobal)
+                      : (x.op == Op::Load || x.op == Op::Store)))
+          score += weights[i - plan->head];
+      }
+      scores.emplace_back(score, &v);
+    }
+    std::stable_sort(scores.begin(), scores.end(),
+                     [](auto a, auto b) { return a.first > b.first; });
+    for (U i = 0; i < scores.size(); i++) scores[i].second->ref.slot = i;
+    reemit = true;
+  }
+  if (reemit) {
+    code.clear();
+    Compiler lowered{*plan, c.fn, locals, ctx, {code}, {}, {}, {}, {}};
+    if (!lowered.translate()) return {};
+  }
   if (trace)
     std::fprintf(stderr,
                  "jit numeric %s [%u, %u] %zu bytes, %u slots, %zu views, %u "
@@ -592,6 +684,9 @@ bool NativeLoop::run(void* code, std::span<Value> locals, LoopContext& ctx,
     if (v.ref.type == Type::Int) {
       if (!val.small()) return false;
       f.data[i] = val.small_int();
+    } else if (v.ref.type == Type::Wide) {
+      if (h.numtype(val) != Num::I64) return false;
+      f.data[i] = std::bit_cast<double>(int64_t(h.as_int(val)));
     } else if (v.ref.type == Type::Real) {
       if (!h.read_real(val, f.data[i])) return false;
     } else {
@@ -601,7 +696,10 @@ bool NativeLoop::run(void* code, std::span<Value> locals, LoopContext& ctx,
       for (U j = 0; j < i; ++j)
         if (original[j] == view.data && (a.boxed || p.arrays[j].boxed))
           return false;
-      if (a.boxed) {
+      if (a.direct) {
+        if (view.layout != View::Tagged) return false;
+        f.arena = h.real_arena();
+      } else if (a.boxed) {
         // Ordinary arrays carry tagged, possibly shared values. A bounded
         // private shadow avoids modifying immutable boxes or losing aliases.
         if (view.layout != View::Tagged || view.count > kShadowLimit - total)
@@ -647,6 +745,8 @@ bool NativeLoop::run(void* code, std::span<Value> locals, LoopContext& ctx,
       }
       if (v.ref.type == Type::Int)
         dest = Value::immediate(int32_t(f.data[i]));
+      else if (v.ref.type == Type::Wide)
+        dest = h.fixed(Num::I64, std::bit_cast<uint64_t>(f.data[i]));
       else {
         double x;
         if (!h.read_real(dest, x) || !same(x, f.data[i]))

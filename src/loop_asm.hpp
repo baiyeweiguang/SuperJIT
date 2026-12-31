@@ -16,6 +16,7 @@ struct Frame {
   double data[kSlots];
   View arrays[kViews];
   U remaining, work;
+  Heap::RealArena arena;
 };
 
 // Leaf ABI. Only caller-saved registers are touched. v0/v1 or xmm0/xmm1
@@ -285,7 +286,156 @@ class Machine {
     return 0;
   }
 #endif
+  // An i64 occupies the same spill slot as an f64, but its bits are never
+  // rounded through floating point. Each operation has a guard exit.
+  U wide_math(Op op, bool left, bool right) {
+#if defined(__aarch64__)
+    word(left ? 0x9e660002 : 0x9e780002);
+    word(right ? 0x9e660023 : 0x9e780023);
+    U fail;
+    if (op == Op::Mod || op == Op::Div) {
+      word(0x91000464);  // add x4,x3,#1
+      word(0xf100049f);  // zero and -1 take the interpreter path
+      fail = jump(BelowEqual);
+      word(0x9ac30c44);
+      word(op == Op::Mod ? 0x9b038882 : 0xaa0403e2);  // msub or quotient
+    } else if (op == Op::Mul) {
+      word(0x9b437c44);
+      word(0x9b037c42);  // smulh and mul
+      word(0xeb82fc9f);
+      fail = jump(Different);
+    } else {
+      word(op == Op::Add ? 0xab030042 : 0xeb030042);
+      fail = jump(Overflow);
+    }
+    word(left || right ? 0x9e670040 : 0x9e620040);  // fmov or scvtf
+#else
+    if (left)
+      emit({0x66, 0x48, 0x0f, 0x7e, 0xc0});
+    else
+      emit({0xf2, 0x48, 0x0f, 0x2c, 0xc0});
+    if (right)
+      emit({0x66, 0x49, 0x0f, 0x7e, 0xca});
+    else
+      emit({0xf2, 0x4c, 0x0f, 0x2c, 0xd1});
+    U fail;
+    if (op == Op::Mod || op == Op::Div) {
+      // Guard both zero and -1 to exclude the INT64_MIN / -1 trap.
+      emit({0x49, 0x8d, 0x52, 1, 0x48, 0x83, 0xfa, 1});
+      fail = jump(BelowEqual);
+      emit({0x48, 0x99, 0x49, 0xf7, 0xfa});
+      if (op == Op::Mod) emit({0x48, 0x89, 0xd0});
+    } else {
+      if (op == Op::Mul)
+        emit({0x49, 0x0f, 0xaf, 0xc2});
+      else
+        emit({0x4c, uint8_t(op == Op::Add ? 1 : 0x29), 0xd0});
+      fail = jump(Overflow);
+    }
+    if (left || right)
+      emit({0x66, 0x48, 0x0f, 0x6e, 0xc0});
+    else
+      emit({0xf2, 0x48, 0x0f, 0x2a, 0xc0});
+#endif
+    return fail;
+  }
+  U wide_index() {
+#if defined(__aarch64__)
+    word(0x9e660002);
+    word(0xd35efc44);
+    word(0xf100009f);
+    U fail = jump(Different);
+    word(0x1e620040);
+#else
+    emit(
+        {0x66, 0x48, 0x0f, 0x7e, 0xc0, 0x48, 0x89, 0xc6, 0x48, 0xc1, 0xee, 30});
+    U fail = jump(Different);
+    emit({0xf2, 0x0f, 0x2a, 0xc0});
+#endif
+    return fail;
+  }
+  // Tagged i64 values with signed 24-bit payload, guarded on every access.
+  U compact_get() {
+#if defined(__aarch64__)
+    word(0xb8625864);
+    word(0x13846887);
+    word(0x12001ce7);
+    word(0x7100a0ff);
+    U fail = jump(Different);
+    word(0x93426484);
+    word(0x9e670080);
+#else
+    emit({0x8b, 0x34, 0x8a, 0x89, 0xf0, 0x25});
+    word(0xfc000003);
+    byte(0x3d);
+    word(0xa0000000);
+    U fail = jump(Different);
+    emit({0xc1, 0xe6, 6, 0xc1, 0xfe, 8, 0x48, 0x63, 0xf6, 0x66, 0x48, 0x0f,
+          0x6e, 0xc6});
+#endif
+    return fail;
+  }
+  U compact_set() {
+#if defined(__aarch64__)
+    word(0x9e660024);
+    word(0x93405c87);
+    word(0xeb07009f);
+    U fail = jump(Different);
+    word(0x531e5c84);
+    word(0x52b40007);
+    word(0x2a070084);
+    word(0xb8225864);
+#else
+    emit({0x66, 0x48, 0x0f, 0x7e, 0xce, 0x48, 0x89, 0xf0, 0x48, 0xc1, 0xe0, 40,
+          0x48, 0xc1, 0xf8, 40, 0x48, 0x39, 0xf0});
+    U fail = jump(Different);
+    emit({0xc1, 0xe6, 2, 0x81, 0xe6});
+    word(0x03ffffff);
+    emit({0x81, 0xce});
+    word(0xa0000000);
+    emit({0x89, 0x34, 0x8a});
+#endif
+    return fail;
+  }
+  // The array index was checked by bounds(). Verify the tagged handle
+  // before touching the arena, and verify its header before loading f64.
+  template <class Guard>
+  void boxed_get(Guard guard) {
+    constexpr U base = offsetof(Frame, arena),
+                size = base + offsetof(Heap::RealArena, extent),
+                tag = base + offsetof(Heap::RealArena, header);
+#if defined(__aarch64__)
+    word(0xb8625864);
+    word(0x7200049f);
+    guard(jump(Different));
+    word(0x51001084);
+    read32(size, 7);
+    word(0x6b07009f);
+    guard(jump(AboveEqual));
+    word(0xf9400003 | ((base / 8) << 10));
+    word(0xb8644862);
+    read32(tag, 7);
+    word(0x6b07005f);
+    guard(jump(Different));
+    word(0x8b244063);
+    word(0xfc404060);
+#else
+    emit({0x8b, 0x04, 0x8a, 0xa8, 3});
+    guard(jump(Different));
+    emit({0x83, 0xe8, 4, 0x3b, 0x87});
+    word(size);
+    guard(jump(AboveEqual));
+    emit({0x48, 0x8b, 0x97});
+    word(base);
+    emit({0x8b, 0x34, 0x02, 0x3b, 0xb7});
+    word(tag);
+    guard(jump(Different));
+    emit({0xf2, 0x0f, 0x10, 0x44, 0x02, 4});
+#endif
+  }
+  U forwarded = UINT32_MAX, after_store = 0;
   void load(U slot, U r) {
+    if (!r && slot == forwarded && pos() == after_store) return;
     if (slot < registers)
       move(r, reg(slot));
     else if (slot >= kVars && slot < kVars + 3)
@@ -300,6 +450,9 @@ class Machine {
       move(reg(registers + slot - kVars), 0);
     else
       memory(slot, 0, true);
+    // Temporary expressions cannot span a control-flow boundary.
+    forwarded = slot >= kVars ? slot : UINT32_MAX;
+    after_store = pos();
   }
 };
 }  // namespace sj::loops

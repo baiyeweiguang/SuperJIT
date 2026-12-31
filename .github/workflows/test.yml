@@ -16,6 +16,14 @@ jobs:
       - name: Verify decimal literals and JSON
         run: |
           test "$(printf 'print(1.25 + 2.5, 1.5f32, json_stringify(json_parse("4.50")))' | build/sj -)" = "3.75 1.5 4.5"
+      - name: Check native recursion and boxed array reads
+        run: |
+          printf '%s\n' 'fn sum(a,n){if(n==0){return a[0];}return a[n]+sum(a,n-1);} let a=int_array(160,2);print(sum(a,159));' | build/sj --jit-threshold 1 --json - >build/value 2>build/stats
+          test "$(cat build/value)" = 320
+          python3 -c 'import json; assert json.load(open("build/stats"))["vm"]["jit_recursive_calls"] > 0'
+          printf '%s\n' 'let a=array(9001,1.25);let s=0.0;let i=0;while(i<9001){s=s+a[i];i=i+1;}print(s);' | build/sj --jit-threshold 1 --json - >build/value 2>build/stats
+          test "$(cat build/value)" = 11251.25
+          python3 -c 'import json; assert json.load(open("build/stats"))["vm"]["jit_iterations"] > 0'
       - name: Run a script from a private package
         run: |
           build/sj --compile-artifact build/orders.sjp examples/orders.sj

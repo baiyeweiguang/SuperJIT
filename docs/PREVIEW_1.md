@@ -32,7 +32,7 @@ Mandelbrot 1000 and both HTTP inputs used more peak RSS than TinyJIT. MerkleTree
 | Imports | 5/5 in each mode | One temporary path normalized per mode |
 | FFI example | Same numeric value in both modes | SuperJIT prints `10` where the reference prints `1e+01` |
 | Negative scripts | 37 compile rejections and 31 runtime rejections out of 72 | Four ordinary integer cases differ. 63 agree on phase. Nine diagnostics need separate message or position review |
-| JIT | Small integers, doubles, guarded array access, branches, nested loops and selected direct calls. 59 differential cases passed on x86-64 and emulated Linux ARM64 | Recursion, dynamic calls and unsupported types use the VM. No hardware ARM64 timings yet |
+| JIT | Small integers, doubles, guarded array access, branches, nested loops, signed i64 arithmetic and selected direct calls including integer self-recursion. 59 differential cases passed on x86-64 and emulated Linux ARM64 | Object recursion, dynamic calls and unsupported types use the VM. New paths tested under ARM64 emulation |
 | Platforms | Linux x86-64 local regression, sanitizer and performance runs. [CI checks](https://github.com/baiyeweiguang/SuperJIT/actions/workflows/test.yml) on Linux x86-64, Linux ARM64 and macOS | The Linux performance tables cannot establish Apple ARM64 performance |
 
 A reference script whose name mentions JIT can still execute in the VM. Use `--json --dump-jit --dump-ir` for evidence of actual native entry. Keep the last line of stderr as the JSON record when combining diagnostic switches.

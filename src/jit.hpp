@@ -7,6 +7,10 @@
 
 namespace sj {
 struct LoopContext;
+struct Unit;
+struct Continuation {
+  uint32_t pc, base, argc;
+};
 
 // One instance per runtime. The module and its immutable functions must outlive
 // this cache. Each native invocation commits at most 4096 complete loop trips.
@@ -27,6 +31,13 @@ class RegionJit {
              std::span<Value> locals, std::span<Value> globals,
              unsigned threshold, const RegionJit* prepared = nullptr,
              uint32_t* rejected = nullptr, LoopContext* loop = nullptr);
+  // Called at a direct self-call after the VM has populated its frame.
+  // Updates the VM stack and PC on a completed call or a guarded exit.
+  // False means the function is structurally ineligible for this activation.
+  bool recurse(const Unit& unit, uint32_t id, Heap& heap,
+               std::vector<Value>& stack, size_t& base, uint32_t& pc,
+               std::vector<Continuation>& callers, unsigned threshold);
+  uint64_t recursive_calls = 0;
   bool dump_jit = false, dump_ir = false;
   std::uint64_t prepared_runs = 0;
   std::uint64_t bytes = 0, runs = 0, compiles = 0, steps = 0, instructions = 0;

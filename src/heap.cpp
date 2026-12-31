@@ -1236,14 +1236,38 @@ Value Heap::value_at(Value obj, std::size_t pos) const {
   if (pos >= length(impl->words[i])) bounds();
   return {impl->words[impl->words[i + 1] + pos * 2 + 1]};
 }
+Heap::RealArena Heap::real_arena() const {
+  // A handle minus four is the byte offset of its header. Reserve two
+  // payload words beyond the last admissible header.
+  static_assert(ref(0).bits == 4 && ref(1).bits == 8);
+  return {impl->words.get(), impl->end > 2 ? (impl->end - 2) * 4 : 0,
+          header(Kind::F64)};
+}
+
 // Integer subscripts are common in both typed and general arrays. Decode
-// the header once and keep all accesses bounds checked. Raw memory, strings,
-// missing optional indices and conversions still go through their own paths.
+// the header once and keep all accesses bounds checked. Shared regions,
+// strings, missing optional indices and conversions still go through their own
+// paths.
 Heap::LoopView Heap::loop_view(Value v) const {
   Word i = index_of(v);
   if ((v.bits & 3) || i >= impl->end) return {};
   auto* words = impl->words.get();
   Word head = words[i], count = length(head);
+  // Only borrow private integer storage. A shared region needs the ordinary
+  // per-access lock. No allocation, scheduling or free occurs in native code.
+  if (tag(head) == raw_tag && (head & 255) == Word(Num::Int)) {
+    Word id = words[i + 1], start = words[i + 2];
+    auto it = impl->regions.find(id);
+    if (id == impl->pinned_region || it == impl->regions.end() ||
+        !it->second.owner || it->second.region.use_count() != 1)
+      return {};
+    auto& r = *it->second.region;
+    if (!r.data || start >= r.count || r.element != Word(Num::Int)) return {};
+    count = head & 256 ? r.count - start : words[i + 3];
+    if (!count || count > r.count - start) return {};
+    return {LoopView::Integers, count,
+            r.data.get() + size_t(start) * sizeof(Word)};
+  }
   if (!count) return {};
   if (tag(head) == Word(Kind::Array))
     return {LoopView::Tagged, count, words + words[i + 1]};

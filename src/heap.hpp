@@ -112,6 +112,11 @@ class Heap {
     void* data = nullptr;
   };
   LoopView loop_view(Value) const;
+  struct RealArena {
+    const uint32_t* words;
+    uint32_t extent, header;
+  };
+  RealArena real_arena() const;
   bool indexed(Value array, Value key, Value& value, bool store);
   // The symbol must belong to an immutable module outliving this heap.
   bool record_slot(Value object, const std::string& name, Value& value,

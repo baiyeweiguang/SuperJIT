@@ -87,7 +87,11 @@ string Runtime::stats() const {
          to_string(stack.capacity() * sizeof(Value)) +
          ",\"jit_bytes\":" + to_string(jit.bytes) +
          ",\"jit_runs\":" + to_string(jit.runs) +
+         ",\"jit_instructions\":" + to_string(jit.instructions) +
          ",\"jit_iterations\":" + to_string(jit.steps) +
+         (jit.recursive_calls
+              ? ",\"jit_recursive_calls\":" + to_string(jit.recursive_calls)
+              : "") +
          (jit.prepared_runs
               ? ",\"jit_prepared_runs\":" + to_string(jit.prepared_runs)
               : "") +
@@ -191,6 +195,68 @@ static double evaluate_real(Op op, double a, double b) {
       return a / b;
   }
 }
+// A pure leaf projection can return a parameter, follow a record path or
+// choose a default on nil. Never speculate across a poll. On a shape miss
+// leave the arguments untouched so invoke() can perform full field dispatch.
+static bool project(Heap& heap, const Unit& unit, const Function& fn, Args args,
+                    uint64_t& steps, Value& result) {
+  const auto& code = fn.code;
+  if (code.size() > 24 || fn.arity != args.size() || fn.variadic ||
+      fn.flavor != Flavor::Plain || !fn.captures.empty() ||
+      (steps & 255) + code.size() >= 256)
+    return false;
+  Value v;
+  bool live = false;
+  uint32_t pc = 0, cost = 0;
+  while (pc < code.size()) {
+    auto ins = code[pc++];
+    ++cost;
+    switch (ins.op) {
+      case Op::Load:
+        if (live || ins.a >= args.size()) return false;
+        v = args[ins.a];
+        live = true;
+        break;
+      case Op::Int:
+        if (live || ins.flags != 1) return false;
+        v = {ins.a};
+        live = true;
+        break;
+      case Op::Field:
+        if (!live || !heap.record_slot(v, unit.module.strings[ins.a], v, false))
+          return false;
+        break;
+      case Op::Null: {
+        if (!live) {
+          v = {};
+          live = true;
+          break;
+        }
+        if (pc + 1 >= code.size()) return false;
+        auto cmp = code[pc++].op;
+        auto jump = code[pc++];
+        if ((cmp != Op::Eq && cmp != Op::Ne) ||
+            (jump.op != Op::JumpFalse && jump.op != Op::JumpTrue) ||
+            jump.a < pc)
+          return false;
+        if (((v.bits == 0) == (cmp == Op::Eq)) == (jump.op == Op::JumpTrue))
+          pc = jump.a;
+        live = false;
+        cost += 2;
+        break;
+      }
+      case Op::Return:
+        if (!live) return false;
+        result = v;
+        steps += cost;
+        return true;
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
 Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
                       Value closure) {
   if (inst.unit->module.functions.at(fid).flavor != Flavor::Plain &&
@@ -217,9 +283,6 @@ Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
   // Same-function recursion reuses this interpreter activation. Keep callers'
   // operands in the GC-visible VM stack instead of using a native frame per
   // call.
-  struct Continuation {
-    uint32_t pc, base, argc;
-  };
   std::vector<Continuation> callers;
   size_t nargs = stack.size() - base;
   if (nargs < fn.min_arity || (!fn.variadic && nargs > fn.arity))
@@ -242,6 +305,7 @@ Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
   // Cache only structurally unsupported regions for this activation.
   // A failed type guard must be retried on later trips.
   uint32_t rejected = UINT32_MAX;
+  bool try_recursive = opt.jit && !opt.fuel;
   auto trap = [&](Issue& err) {
     auto pos = fn.locs[pc - 1];
     if (err.path.empty()) {
@@ -311,6 +375,24 @@ Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
                        h.record_slot(v, u.module.strings[next.a], v, false)) {
               ++pc;
               ++steps;
+            }
+          }
+          // A nil comparison cannot call user code. Fuse the branch only
+          // when its complete sequence fits in this polling window.
+          if (!opt.fuel && (steps & 255) <= 251 && pc + 2 < fn.code.size() &&
+              fn.code[pc].op == Op::Null) {
+            auto cmp = fn.code[pc + 1].op;
+            if (cmp == Op::Eq || cmp == Op::Ne) {
+              bool yes = (!v.bits) == (cmp == Op::Eq);
+              auto branch = fn.code[pc + 2];
+              if (branch.op == Op::JumpFalse || branch.op == Op::JumpTrue) {
+                pc = yes == (branch.op == Op::JumpTrue) ? branch.a : pc + 3;
+                steps += 3;
+                break;
+              }
+              v = h.boolean(yes);
+              pc += 2;
+              steps += 2;
             }
           }
           push(v);
@@ -529,9 +611,20 @@ Value Runtime::invoke(Instance& inst, uint32_t fid, size_t base,
                 base = offset;
                 nargs = op.b;
                 stack.resize(base + fn.locals);
+                if (try_recursive && nargs == fn.arity) {
+                  auto prior = jit.runs;
+                  try_recursive = jit.recurse(u, fid, h, stack, base, pc,
+                                              callers, opt.threshold);
+                  if (prior != jit.runs) tick();
+                }
                 continue;
               }
-              result = invoke(instances.at(target.unit), target.index, offset);
+              if (opt.fuel || depth >= 256 || offset > 1024 * 1024 ||
+                  target.unit != &u ||
+                  !project(h, u, u.module.functions[target.index], argv, steps,
+                           result))
+                result =
+                    invoke(instances.at(target.unit), target.index, offset);
             } else {
               if (op.flags == 2) {
                 auto t = cfg.tools.find(target.builtin);
